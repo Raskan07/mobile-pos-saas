@@ -489,17 +489,43 @@ export function ShopAuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setBranches([]);
     setOriginalAdminUser(null);
+    setRolePermissions(null);
     setActiveBranchId(DEFAULT_BRANCH_ID);
     setActiveBranchName("Main Branch");
-    let redirectLogin = "/shop";
+
     if (typeof window !== "undefined") {
-      sessionStorage.removeItem(STORAGE_KEY);
-      if (window.location.pathname.startsWith("/v1-shop")) {
-        redirectLogin = "/v1-shop";
+      try {
+        sessionStorage.removeItem(STORAGE_KEY);
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (
+            k &&
+            (k.startsWith(SHOP_CACHE_PREFIX) ||
+              k.startsWith(PERM_CACHE_PREFIX) ||
+              k.startsWith(BRANCH_CACHE_PREFIX))
+          ) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => sessionStorage.removeItem(k));
+      } catch {
+        // ignore storage errors
       }
+
+      // Belt-and-suspenders async cookie clear + instant hard navigation to /v1-shop?logout=1
+      // where proxy.ts atomically clears skyfox_shop_session in the same HTTP hop (0ms race-free)
+      void fetch("/api/auth/shop/session", {
+        method: "DELETE",
+        keepalive: true,
+        cache: "no-store",
+      }).catch(() => {});
+
+      window.location.replace("/v1-shop?logout=1");
+      return;
     }
-    void fetch("/api/auth/shop/session", { method: "DELETE" }).catch(() => {});
-    router.push(redirectLogin);
+
+    router.replace("/v1-shop");
   }, [router]);
 
   const switchUser = useCallback((targetUser: ShopUser) => {

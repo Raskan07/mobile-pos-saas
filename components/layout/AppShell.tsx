@@ -138,10 +138,13 @@ export function AppShell({ children }: AppShellProps) {
 
           <button
             type="button"
-            onClick={async () => {
-              await fetch("/api/auth/super-admin/session", { method: "DELETE" }).catch(() => {});
-              router.replace("/sup-ad-min");
-              router.refresh();
+            onClick={() => {
+              void fetch("/api/auth/super-admin/session", {
+                method: "DELETE",
+                keepalive: true,
+                cache: "no-store",
+              }).catch(() => {});
+              window.location.replace("/sup-ad-min?logout=1");
             }}
             className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 border border-white/[0.08] hover:border-rose-500/35 text-xs font-semibold text-zinc-300 hover:text-rose-200 flex items-center gap-1.5 cursor-pointer transition-all"
             title="Sign Out Super Admin"

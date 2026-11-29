@@ -33,6 +33,7 @@ import {
   SHOP_SESSION_COOKIE_NAME,
   verifySuperAdminSessionToken,
   verifyShopServerSessionToken,
+  getSecureCookieOptions,
 } from "@/lib/auth/serverSession";
 
 const EXPLICIT_SUP_ADMIN_SUBPATHS = new Set([
@@ -93,6 +94,17 @@ export async function proxy(request: NextRequest) {
   // ==========================================================================
 
   if (pathname === "/sup-ad-min") {
+    if (request.nextUrl.searchParams.has("logout")) {
+      const cleanUrl = new URL("/sup-ad-min", request.url);
+      const res = NextResponse.redirect(cleanUrl);
+      res.cookies.set(SUPER_ADMIN_COOKIE_NAME, "", {
+        ...getSecureCookieOptions(0),
+        maxAge: 0,
+        expires: new Date(0),
+      });
+      res.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res;
+    }
     if (hasValidSuperAdmin) {
       return NextResponse.redirect(new URL("/sup-ad-min/dashboard", request.url));
     }
@@ -139,6 +151,17 @@ export async function proxy(request: NextRequest) {
   const isLegacyShopLogin = pathname === "/shop" || pathname === "/shop/login";
 
   if (isV1ShopLogin || isLegacyShopLogin) {
+    if (request.nextUrl.searchParams.has("logout")) {
+      const cleanUrl = new URL("/v1-shop", request.url);
+      const res = NextResponse.redirect(cleanUrl);
+      res.cookies.set(SHOP_SESSION_COOKIE_NAME, "", {
+        ...getSecureCookieOptions(0),
+        maxAge: 0,
+        expires: new Date(0),
+      });
+      res.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+      return res;
+    }
     // Note: Super Admin session does NOT authenticate a shop user
     const wantsSwitch = request.nextUrl.searchParams.has("shopId");
     if (hasValidShopUser && !wantsSwitch) {

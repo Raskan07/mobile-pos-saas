@@ -93,10 +93,14 @@ export async function GET(request: NextRequest) {
 }
 
 export async function DELETE() {
-  const response = NextResponse.json({ authenticated: false, loggedOut: true });
+  const response = NextResponse.json(
+    { authenticated: false, loggedOut: true },
+    { headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
+  );
   response.cookies.set(SHOP_SESSION_COOKIE_NAME, "", {
     ...getSecureCookieOptions(0),
     maxAge: 0,
+    expires: new Date(0),
   });
   return response;
 }

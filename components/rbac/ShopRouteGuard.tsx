@@ -8,7 +8,7 @@
  *   is suspended by Root Admin (`shop.status === "suspended"` or `shop.subscription?.status === "suspended"`).
  */
 
-import React, { Suspense } from "react";
+import React, { Suspense, useEffect } from "react";
 import { usePathname, useSearchParams, useRouter } from "next/navigation";
 import {
   ShieldAlert,
@@ -28,7 +28,7 @@ function ShopRouteGuardInner({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { logout } = useShopAuth();
+  const { logout, isLoading: isAuthLoading } = useShopAuth();
   const {
     user,
     shop,
@@ -37,6 +37,18 @@ function ShopRouteGuardInner({ children }: { children: React.ReactNode }) {
     canAccessModule,
     canAccessSubPermission,
   } = useRBAC();
+
+  const isPublicAuthPage =
+    pathname === "/shop" ||
+    pathname === "/shop/login" ||
+    pathname === "/v1-shop" ||
+    pathname === "/v1-shop/login";
+
+  useEffect(() => {
+    if (!isPublicAuthPage && !isAuthLoading && (!isAuthenticated || !user)) {
+      window.location.replace("/v1-shop?logout=1");
+    }
+  }, [isPublicAuthPage, isAuthLoading, isAuthenticated, user]);
 
   const viewParam = searchParams.get("view");
   const requirement = resolveRoutePermissionRequirement(pathname, viewParam);
@@ -144,7 +156,6 @@ function ShopRouteGuardInner({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => {
                 logout();
-                router.replace("/shop");
               }}
               className="px-3.5 py-2 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
             >
@@ -161,7 +172,21 @@ function ShopRouteGuardInner({ children }: { children: React.ReactNode }) {
     );
   }
 
-  // Public login / base POS routes do not require module-level gate
+  // Allow public shop authentication pages immediately
+  if (isPublicAuthPage) {
+    return <>{children}</>;
+  }
+
+  // Block any protected shop route (including /v1-shop/dashboard & /shop/dashboard) while auth hydrates or redirects on logout
+  if (isAuthLoading || !isAuthenticated || !user) {
+    return (
+      <div className="min-h-screen bg-[#050508] text-zinc-200 flex flex-col items-center justify-center p-6 select-none">
+        <div className="w-6 h-6 rounded-full border-2 border-orange-500/30 border-t-orange-500 animate-spin" />
+      </div>
+    );
+  }
+
+  // Authenticated base POS dashboard routes (/shop/dashboard, /v1-shop/dashboard) do not require module-level gate
   if (!requirement.moduleId) {
     return <>{children}</>;
   }
@@ -175,30 +200,6 @@ function ShopRouteGuardInner({ children }: { children: React.ReactNode }) {
           <p className="text-xs font-mono text-zinc-400">
             Verifying role permissions…
           </p>
-        </div>
-      </div>
-    );
-  }
-
-  // If not authenticated, redirect to `/shop` login
-  if (!isAuthenticated || !user) {
-    return (
-      <div className="min-h-screen bg-[#07080d] text-zinc-200 flex flex-col items-center justify-center p-6">
-        <div className="max-w-md w-full rounded-2xl bg-[#0e111a] border border-white/10 p-6 text-center space-y-4">
-          <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 mx-auto">
-            <Lock className="w-6 h-6" />
-          </div>
-          <h2 className="text-base font-bold text-white">Authentication Required</h2>
-          <p className="text-xs text-zinc-400">
-            Please sign in to your shop account to access this module.
-          </p>
-          <button
-            type="button"
-            onClick={() => router.replace("/shop")}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
-          >
-            Go to Shop Login
-          </button>
         </div>
       </div>
     );
