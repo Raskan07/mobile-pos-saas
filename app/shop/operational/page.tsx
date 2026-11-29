@@ -383,10 +383,12 @@ export default function OperationalDailySalesSummaryPage() {
             @media print {
               @page {
                 size: ${paperWidth === "58mm" ? "58mm" : "80mm"} auto;
-                margin: 0mm;
+                margin: 0mm !important;
               }
               html,
               body {
+                width: ${paperWidth === "58mm" ? "48mm" : "70mm"} !important;
+                max-width: ${paperWidth === "58mm" ? "48mm" : "70mm"} !important;
                 background: #ffffff !important;
                 color: #000000 !important;
                 margin: 0 !important;
@@ -398,17 +400,23 @@ export default function OperationalDailySalesSummaryPage() {
               #daily-sales-thermal-print-area,
               #daily-sales-thermal-print-area * {
                 visibility: visible;
+                color: #000000 !important;
+                opacity: 1 !important;
+                font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif !important;
+                font-variant-numeric: tabular-nums !important;
               }
               #daily-sales-thermal-print-area {
                 position: absolute !important;
                 left: 0 !important;
                 top: 0 !important;
-                width: ${paperWidth === "58mm" ? "58mm" : "80mm"} !important;
-                max-width: ${paperWidth === "58mm" ? "58mm" : "80mm"} !important;
+                width: ${paperWidth === "58mm" ? "48mm" : "70mm"} !important;
+                max-width: ${paperWidth === "58mm" ? "48mm" : "70mm"} !important;
+                box-sizing: border-box !important;
                 margin: 0 !important;
-                padding: 3mm 3.5mm !important;
+                padding: 2mm 2.5mm 4mm 2.5mm !important;
                 background: #ffffff !important;
                 color: #000000 !important;
+                font-weight: 600 !important;
                 box-shadow: none !important;
                 border: none !important;
                 border-radius: 0 !important;

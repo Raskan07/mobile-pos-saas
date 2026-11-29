@@ -62,6 +62,10 @@ import {
   saveReceiptSettings,
   resetReceiptSettings,
 } from "@/lib/services/receiptSettingsService";
+import {
+  buildInlineThermalPrintCss,
+  printThermalElement,
+} from "@/lib/utils/thermalPrint";
 
 type ActiveView =
   | "menu"
@@ -252,9 +256,13 @@ export default function ShopSettingsPage() {
     showToast("Receipt layout reset to factory defaults");
   };
 
-  // Trigger test print
+  // Trigger test print using 80mm/58mm high-clarity thermal engine
   const handleTestPrint = () => {
-    window.print();
+    printThermalElement("thermal-receipt-preview", {
+      paperWidth: receiptConfig.paperWidth || "80mm",
+      fontSize: receiptConfig.fontSize || "normal",
+      title: "Test Receipt",
+    });
   };
 
   const logoInputRef = useRef<HTMLInputElement>(null);
@@ -318,44 +326,16 @@ export default function ShopSettingsPage() {
 
   return (
     <div className="min-h-screen bg-[#07080d] text-zinc-100 flex flex-col relative selection:bg-zinc-800">
-      {/* ── Print Specific Styles ── */}
-      <style jsx global>{`
-        @media print {
-          body {
-            background-color: white !important;
-            color: black !important;
-          }
-          /* Hide all page chrome when printing */
-          body * {
-            visibility: hidden;
-          }
-          /* Only make the printable receipt container visible */
-          #thermal-receipt-preview,
-          #thermal-receipt-preview * {
-            visibility: visible;
-          }
-          #thermal-receipt-preview {
-            position: absolute !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 100% !important;
-            max-width: 80mm !important;
-            margin: 0 auto !important;
-            padding: 12px !important;
-            background: white !important;
-            color: black !important;
-            border: none !important;
-            box-shadow: none !important;
-          }
-          #thermal-receipt-preview input,
-          #thermal-receipt-preview textarea {
-            border: none !important;
-            padding: 0 !important;
-            box-shadow: none !important;
-            resize: none !important;
-          }
-        }
-      `}</style>
+      {/* ── Print Specific Styles (80mm/58mm fit + 100% pure black crisp thermal text) ── */}
+      <style
+        dangerouslySetInnerHTML={{
+          __html: buildInlineThermalPrintCss(
+            "#thermal-receipt-preview",
+            receiptConfig.paperWidth || "80mm",
+            receiptConfig.fontSize || "normal"
+          ),
+        }}
+      />
 
       {/* ── Floating Back Arrow (Same as Menu Page) ── */}
       <button

@@ -33,6 +33,10 @@ import { getRepairTicketDetails } from "@/lib/services/repairService";
 import { getStoredReceiptSettings } from "@/lib/services/receiptSettingsService";
 import { ReceiptSettings } from "@/lib/types/receiptSettings";
 import { generateJobCardPdf, generateFinalBillingPdf } from "@/lib/exporters/repairPdfExporter";
+import {
+  buildInlineThermalPrintCss,
+  printThermalElement,
+} from "@/lib/utils/thermalPrint";
 
 export type RepairReceiptMode = "intake" | "billing";
 
@@ -233,7 +237,11 @@ export function RepairReceiptModal({
   if (!isOpen) return null;
 
   const handlePrint = () => {
-    window.print();
+    printThermalElement("pos-receipt-print-area", {
+      paperWidth: receiptSettings.paperWidth || "80mm",
+      fontSize: receiptSettings.fontSize || "normal",
+      title: ticket.ticketNumber || "Repair Receipt",
+    });
   };
 
   const handleDownloadPdf = () => {
@@ -292,31 +300,16 @@ export function RepairReceiptModal({
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-150">
-      {/* ── Print Specific Styles (Matches ReceiptModal.tsx engine) ── */}
-      <style jsx global>{`
-        @media print {
-          body * {
-            visibility: hidden;
-          }
-          #pos-receipt-print-area,
-          #pos-receipt-print-area * {
-            visibility: visible;
-          }
-          #pos-receipt-print-area {
-            position: absolute !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: 100% !important;
-            max-width: 80mm !important;
-            margin: 0 auto !important;
-            padding: 10px !important;
-            background: white !important;
-            color: black !important;
-            box-shadow: none !important;
-            border: none !important;
-          }
-        }
-      `}</style>
+      {/* ── Print Specific Styles (Matches ReceiptModal.tsx 80mm/58mm engine) ── */}
+      <style
+        dangerouslySetInnerHTML={{
+          __html: buildInlineThermalPrintCss(
+            "#pos-receipt-print-area",
+            receiptSettings.paperWidth || "80mm",
+            receiptSettings.fontSize || "normal"
+          ),
+        }}
+      />
 
       <div className="relative w-full max-w-lg bg-[#10121a] border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh] text-zinc-100">
         {/* Top Header & Mode Switcher */}
@@ -430,7 +423,7 @@ export function RepairReceiptModal({
               )}
 
               <div className="pt-1">
-                <span className="inline-block px-2 py-0.5 rounded bg-zinc-900 text-white font-sans font-bold text-[10px] uppercase tracking-wider">
+                <span className="thermal-invert-badge inline-block px-2 py-0.5 rounded bg-zinc-900 text-white font-sans font-bold text-[10px] uppercase tracking-wider">
                   {mode === "intake" ? "JOB RECEIVING RECEIPT" : "FINAL REPAIR BILLING RECEIPT"}
                 </span>
               </div>

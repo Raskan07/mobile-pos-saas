@@ -16,6 +16,10 @@ import {
   InstallmentPaymentRecord,
 } from "@/lib/types/installment";
 import { exportInstallmentAgreementToPdf } from "@/lib/services/installmentService";
+import {
+  buildInlineThermalPrintCss,
+  printThermalElement,
+} from "@/lib/utils/thermalPrint";
 
 interface InstallmentAgreementModalProps {
   plan: InstallmentPlanRecord | null;
@@ -488,27 +492,11 @@ export function InstallmentPaymentReceiptModal({
     >
       <style
         dangerouslySetInnerHTML={{
-          __html: `
-            @media print {
-              body * {
-                visibility: hidden !important;
-              }
-              #installment-thermal-receipt,
-              #installment-thermal-receipt * {
-                visibility: visible !important;
-              }
-              #installment-thermal-receipt {
-                position: absolute !important;
-                left: 0 !important;
-                top: 0 !important;
-                width: 80mm !important;
-                padding: 4mm !important;
-                background: #ffffff !important;
-                color: #000000 !important;
-                box-shadow: none !important;
-              }
-            }
-          `,
+          __html: buildInlineThermalPrintCss(
+            "#installment-thermal-receipt",
+            "80mm",
+            "normal"
+          ),
         }}
       />
 
@@ -634,7 +622,13 @@ export function InstallmentPaymentReceiptModal({
         <div className="p-4 border-t border-zinc-200 flex items-center gap-3 bg-white">
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={() =>
+              printThermalElement("installment-thermal-receipt", {
+                paperWidth: "80mm",
+                fontSize: "normal",
+                title: payment.receiptNumber,
+              })
+            }
             className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
             <Printer className="w-4 h-4" />

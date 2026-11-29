@@ -21,6 +21,10 @@ import {
   PublicDigitalReceipt,
 } from "@/lib/services/whatsappReceiptService";
 import { DEFAULT_RECEIPT_SETTINGS } from "@/lib/types/receiptSettings";
+import {
+  buildInlineThermalPrintCss,
+  printThermalElement,
+} from "@/lib/utils/thermalPrint";
 
 export default function PublicDigitalReceiptPage() {
   const params = useParams<{ token: string }>();
@@ -99,36 +103,26 @@ export default function PublicDigitalReceiptPage() {
 
   const isLeftAligned = receiptSettings.alignment === "left";
 
+  const handleThermalPrint = () => {
+    printThermalElement("pos-digital-receipt-print-area", {
+      paperWidth: receiptSettings.paperWidth || "80mm",
+      fontSize: receiptSettings.fontSize || "normal",
+      title: receipt.invoiceNumber,
+    });
+  };
+
   return (
     <div className="min-h-screen bg-[#07080d] text-white py-8 px-4 flex flex-col items-center">
-      {/* Print Stylesheet matching physical thermal paper output */}
-      <style>{`
-        @media print {
-          body * {
-            visibility: hidden !important;
-          }
-          #pos-digital-receipt-print-area,
-          #pos-digital-receipt-print-area * {
-            visibility: visible !important;
-          }
-          #pos-digital-receipt-print-area {
-            position: fixed !important;
-            left: 0 !important;
-            top: 0 !important;
-            width: ${receiptSettings.paperWidth === "58mm" ? "58mm" : "80mm"} !important;
-            max-width: ${receiptSettings.paperWidth === "58mm" ? "58mm" : "80mm"} !important;
-            margin: 0 !important;
-            padding: 4mm !important;
-            background: #ffffff !important;
-            color: #000000 !important;
-            box-shadow: none !important;
-            border: none !important;
-          }
-          .no-print {
-            display: none !important;
-          }
-        }
-      `}</style>
+      {/* Print Stylesheet matching 80mm/58mm physical thermal paper output */}
+      <style
+        dangerouslySetInnerHTML={{
+          __html: buildInlineThermalPrintCss(
+            "#pos-digital-receipt-print-area",
+            receiptSettings.paperWidth || "80mm",
+            receiptSettings.fontSize || "normal"
+          ),
+        }}
+      />
 
       {/* Top Verification Badge & Print Bar */}
       <div className="no-print w-full max-w-[400px] mb-4 flex items-center justify-between gap-3 bg-[#11131a] border border-white/10 rounded-xl px-4 py-3 shadow-lg">
@@ -146,7 +140,7 @@ export default function PublicDigitalReceiptPage() {
         </div>
         <button
           type="button"
-          onClick={() => window.print()}
+          onClick={handleThermalPrint}
           className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white transition-all cursor-pointer shrink-0"
         >
           <Printer className="w-3.5 h-3.5" />
@@ -158,22 +152,22 @@ export default function PublicDigitalReceiptPage() {
       <div className="w-full">
         <div
           id="pos-digital-receipt-print-area"
-          style={{ backgroundColor: "#ffffff", color: "#18181b" }}
-          className={`mx-auto h-fit bg-white text-zinc-900 rounded-xl p-6 shadow-2xl font-mono text-xs leading-relaxed transition-all ${
+          style={{ backgroundColor: "#ffffff", color: "#000000" }}
+          className={`mx-auto h-fit bg-white text-black rounded-xl p-4 shadow-2xl font-sans tabular-nums leading-snug transition-all ${
             receiptSettings.paperWidth === "58mm"
-              ? "max-w-[280px] w-full"
-              : "max-w-[400px] w-full"
+              ? "max-w-[250px] w-full text-[11px]"
+              : "max-w-[320px] w-full text-[12px]"
           }`}
         >
           {/* Store Branding Header */}
           <div
-            className={`border-b border-dashed border-zinc-300 pb-4 mb-3 flex flex-col ${
+            className={`border-b border-dashed border-black pb-3 mb-2.5 flex flex-col ${
               isLeftAligned ? "items-start text-left" : "items-center text-center"
             }`}
           >
             {receiptSettings.showLogo &&
               (receiptSettings.logoUrl ? (
-                <div className="mb-2.5">
+                <div className="mb-2">
                   <img
                     src={receiptSettings.logoUrl}
                     alt="Store Logo"
@@ -181,41 +175,43 @@ export default function PublicDigitalReceiptPage() {
                   />
                 </div>
               ) : (
-                <div className="w-9 h-9 rounded-lg bg-zinc-900 text-white flex items-center justify-center mb-2">
+                <div className="thermal-invert-badge w-8 h-8 rounded-lg bg-black text-white flex items-center justify-center mb-1.5">
                   <Store className="w-4 h-4" />
                 </div>
               ))}
 
             {receiptSettings.showShopName && (
-              <h2 className="text-base font-black tracking-tight uppercase text-zinc-900">
+              <h2 className="text-[16px] font-black tracking-tight uppercase text-black leading-tight">
                 {receiptSettings.headerTitle || receipt.shopName}
               </h2>
             )}
 
             {receiptSettings.tagline && (
-              <p className="text-[11px] text-zinc-600 font-sans mt-0.5">
+              <p className="text-[11px] font-semibold text-black mt-0.5">
                 {receiptSettings.tagline}
               </p>
             )}
 
             {receiptSettings.address && (
-              <p className="text-[10px] text-zinc-500 mt-1">{receiptSettings.address}</p>
+              <p className="text-[11px] font-semibold text-black mt-0.5 leading-snug">
+                {receiptSettings.address}
+              </p>
             )}
 
             {(receiptSettings.phone || receiptSettings.email) && (
-              <p className="text-[10px] text-zinc-500 mt-0.5">
+              <p className="text-[11px] font-bold text-black mt-0.5">
                 {[receiptSettings.phone, receiptSettings.email].filter(Boolean).join(" • ")}
               </p>
             )}
 
             {receiptSettings.taxNumber && (
-              <p className="text-[10px] text-zinc-700 font-semibold mt-0.5">
+              <p className="text-[11px] text-black font-bold mt-0.5">
                 {receiptSettings.taxNumber}
               </p>
             )}
 
             {(receiptSettings.showBranchName || receiptSettings.showShopId) && (
-              <p className="text-[10px] text-zinc-500 mt-1">
+              <p className="text-[10.5px] font-semibold text-black mt-0.5">
                 {receiptSettings.showBranchName ? receipt.branchName : ""}
                 {receiptSettings.showBranchName && receiptSettings.showShopId ? " • " : ""}
                 {receiptSettings.showShopId ? `ID: ${receipt.shopId}` : ""}
@@ -224,39 +220,41 @@ export default function PublicDigitalReceiptPage() {
           </div>
 
           {/* Metadata Grid */}
-          <div className="border-b border-dashed border-zinc-300 pb-3 mb-3 space-y-1 text-[11px]">
+          <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-1 text-[11.5px]">
             {receiptSettings.showInvoiceNumber && (
-              <div className="flex justify-between">
-                <span className="text-zinc-500">Invoice #:</span>
-                <span className="font-bold text-zinc-900">{receipt.invoiceNumber}</span>
+              <div className="thermal-row flex justify-between items-baseline gap-2">
+                <span className="font-semibold text-black">Invoice #:</span>
+                <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
+                  {receipt.invoiceNumber}
+                </span>
               </div>
             )}
             {receiptSettings.showDate && (
-              <div className="flex justify-between">
-                <span className="text-zinc-500">Date:</span>
-                <span className="text-zinc-800">
+              <div className="thermal-row flex justify-between items-baseline gap-2">
+                <span className="font-semibold text-black">Date:</span>
+                <span className="font-bold text-black shrink-0 whitespace-nowrap">
                   {formattedDate} {formattedTime}
                 </span>
               </div>
             )}
             {receiptSettings.showCashierName && (
-              <div className="flex justify-between">
-                <span className="text-zinc-500">Cashier:</span>
-                <span className="text-zinc-800">{receipt.cashierName}</span>
+              <div className="thermal-row flex justify-between items-baseline gap-2">
+                <span className="font-semibold text-black">Cashier:</span>
+                <span className="font-bold text-black text-right">{receipt.cashierName}</span>
               </div>
             )}
             {receiptSettings.showPaymentMethod && (
-              <div className="flex justify-between">
-                <span className="text-zinc-500">Payment:</span>
-                <span className="font-bold uppercase text-zinc-900">
+              <div className="thermal-row flex justify-between items-baseline gap-2">
+                <span className="font-semibold text-black">Payment:</span>
+                <span className="font-extrabold uppercase text-black shrink-0 whitespace-nowrap">
                   {receipt.paymentMethod}
                 </span>
               </div>
             )}
             {receiptSettings.showCustomerInfo && receipt.customerName && (
-              <div className="flex justify-between">
-                <span className="text-zinc-500">Customer:</span>
-                <span className="font-bold text-zinc-900">
+              <div className="thermal-row flex justify-between items-baseline gap-2">
+                <span className="font-semibold text-black">Customer:</span>
+                <span className="font-bold text-black text-right break-words">
                   {receipt.customerName}
                   {receipt.customerPhoneMasked ? ` (${receipt.customerPhoneMasked})` : ""}
                 </span>
@@ -265,49 +263,52 @@ export default function PublicDigitalReceiptPage() {
           </div>
 
           {/* Line Items Header */}
-          <div className="border-b border-zinc-300 pb-1.5 mb-2 flex justify-between text-[10px] font-bold uppercase text-zinc-500">
+          <div className="thermal-row border-b-[1.5px] border-black pb-1 mb-2 flex justify-between text-[10.5px] font-extrabold uppercase tracking-wide text-black">
             <span>Item / Qty × Price</span>
-            <span>Amount</span>
+            <span className="shrink-0">Amount</span>
           </div>
 
           {/* Line Items List */}
-          <div className="border-b border-dashed border-zinc-300 pb-3 mb-3 space-y-2.5">
+          <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-2">
             {receipt.items.map((item, idx) => (
-              <div key={`${item.sku || item.name}-${idx}`} className="text-[11px]">
-                <div className="font-bold text-zinc-900 leading-snug">{item.name}</div>
-                {(receiptSettings.showItemVariant || receiptSettings.showItemSku) && (
-                  <div className="text-[10px] text-zinc-500">
-                    {receiptSettings.showItemVariant && item.variant ? item.variant : ""}
-                    {receiptSettings.showItemVariant &&
-                    item.variant &&
-                    receiptSettings.showItemSku &&
-                    item.sku
-                      ? " • "
-                      : ""}
-                    {receiptSettings.showItemSku && item.sku ? `SKU: ${item.sku}` : ""}
-                  </div>
-                )}
-                <div className="flex justify-between items-center mt-0.5 text-zinc-700">
-                  <span>
+              <div key={`${item.sku || item.name}-${idx}`} className="text-[12px]">
+                <div className="font-extrabold text-black leading-snug break-words">
+                  {item.name}
+                </div>
+                {(receiptSettings.showItemVariant || receiptSettings.showItemSku) &&
+                  (item.variant || item.sku) && (
+                    <div className="text-[10.5px] font-semibold text-black leading-snug">
+                      {receiptSettings.showItemVariant && item.variant ? item.variant : ""}
+                      {receiptSettings.showItemVariant &&
+                      item.variant &&
+                      receiptSettings.showItemSku &&
+                      item.sku
+                        ? " • "
+                        : ""}
+                      {receiptSettings.showItemSku && item.sku ? `SKU: ${item.sku}` : ""}
+                    </div>
+                  )}
+                <div className="thermal-row flex justify-between items-baseline gap-2 mt-0.5 text-[11.5px] text-black">
+                  <span className="font-semibold min-w-0">
                     {item.quantity} × {formatMoney(item.unitPrice)}
                     {item.originalUnitPrice && item.originalUnitPrice > item.unitPrice && (
-                      <span className="ml-1 line-through text-zinc-400">
+                      <span className="ml-1 line-through font-normal">
                         {formatMoney(item.originalUnitPrice)}
                       </span>
                     )}
                   </span>
-                  <span className="font-bold text-zinc-900">
+                  <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
                     {formatMoney(item.subtotal)}
                   </span>
                 </div>
                 {item.promotionName && (
-                  <div className="text-[10px] text-emerald-700">
+                  <div className="text-[10.5px] font-bold text-black">
                     Promo: {item.promotionName}
                     {item.promotionDiscountLabel ? ` (${item.promotionDiscountLabel})` : ""}
                   </div>
                 )}
                 {item.discount > 0 && (
-                  <div className="text-[10px] text-emerald-700">
+                  <div className="text-[10.5px] font-bold text-black">
                     - {formatMoney(item.discount)} (Item Disc.)
                   </div>
                 )}
@@ -316,93 +317,105 @@ export default function PublicDigitalReceiptPage() {
           </div>
 
           {/* Totals Breakdown */}
-          <div className="border-b border-dashed border-zinc-300 pb-3 mb-3 space-y-1.5 text-[11px]">
-            <div className="flex justify-between text-zinc-700">
-              <span>Subtotal</span>
-              <span>{formatMoney(receipt.subtotal)}</span>
+          <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-1 text-[11.5px]">
+            <div className="thermal-row flex justify-between items-baseline gap-2 text-black">
+              <span className="font-semibold">Subtotal</span>
+              <span className="font-bold shrink-0 whitespace-nowrap">
+                {formatMoney(receipt.subtotal)}
+              </span>
             </div>
 
             {receiptSettings.showDiscount &&
               typeof receipt.promotionSavings === "number" &&
               receipt.promotionSavings > 0 && (
-                <div className="flex justify-between text-emerald-700 font-medium">
+                <div className="thermal-row flex justify-between items-baseline gap-2 text-black font-bold">
                   <span>Promotional Savings</span>
-                  <span>(Saved {formatMoney(receipt.promotionSavings)})</span>
+                  <span className="shrink-0 whitespace-nowrap">
+                    Saved {formatMoney(receipt.promotionSavings)}
+                  </span>
                 </div>
               )}
 
             {receiptSettings.showDiscount && receipt.discountAmount > 0 && (
-              <div className="flex justify-between text-emerald-700 font-medium">
+              <div className="thermal-row flex justify-between items-baseline gap-2 text-black font-bold">
                 <span>
                   Discount{receipt.discountLabel ? ` (${receipt.discountLabel})` : ""}
                 </span>
-                <span>-{formatMoney(receipt.discountAmount)}</span>
+                <span className="shrink-0 whitespace-nowrap">
+                  -{formatMoney(receipt.discountAmount)}
+                </span>
               </div>
             )}
 
             {receiptSettings.showTaxBreakdown && (
-              <div className="flex justify-between text-zinc-700">
-                <span>
+              <div className="thermal-row flex justify-between items-baseline gap-2 text-black">
+                <span className="font-semibold">
                   {receipt.taxName || receiptSettings.taxName} ({receipt.taxRateDisplay}%)
                 </span>
-                <span>{formatMoney(receipt.taxAmount)}</span>
+                <span className="font-bold shrink-0 whitespace-nowrap">
+                  {formatMoney(receipt.taxAmount)}
+                </span>
               </div>
             )}
 
-            <div className="flex justify-between text-sm font-black text-zinc-900 pt-1.5 border-t border-zinc-300">
+            <div className="thermal-row flex justify-between items-baseline gap-2 text-[14px] font-black text-black pt-1.5 mt-1 border-t-[1.5px] border-black">
               <span>TOTAL ({receipt.itemCount} items)</span>
-              <span>{formatMoney(receipt.grandTotal)}</span>
+              <span className="shrink-0 whitespace-nowrap">
+                {formatMoney(receipt.grandTotal)}
+              </span>
             </div>
           </div>
 
           {/* Cash Tendered / Change */}
           {receiptSettings.showTenderedAndChange &&
             receipt.paymentMethod.toLowerCase() === "cash" && (
-              <div className="border-b border-dashed border-zinc-300 pb-3 mb-3 space-y-1 text-[11px]">
-                <div className="flex justify-between text-zinc-700">
-                  <span>Cash Tendered</span>
-                  <span>
+              <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-1 text-[11.5px]">
+                <div className="thermal-row flex justify-between items-baseline gap-2 text-black">
+                  <span className="font-semibold">Cash Tendered</span>
+                  <span className="font-bold shrink-0 whitespace-nowrap">
                     {formatMoney(receipt.cashReceived ?? receipt.grandTotal)}
                   </span>
                 </div>
-                <div className="flex justify-between font-bold text-zinc-900">
+                <div className="thermal-row flex justify-between items-baseline gap-2 font-extrabold text-black">
                   <span>Change Due</span>
-                  <span>{formatMoney(receipt.change ?? 0)}</span>
+                  <span className="shrink-0 whitespace-nowrap">
+                    {formatMoney(receipt.change ?? 0)}
+                  </span>
                 </div>
               </div>
             )}
 
           {/* Footer */}
           <div
-            className={`pt-1 space-y-1 flex flex-col ${
+            className={`pt-0.5 space-y-1 flex flex-col ${
               isLeftAligned ? "items-start text-left" : "items-center text-center"
             }`}
           >
             {receiptSettings.footerNote && (
-              <p className="text-[11px] font-bold text-zinc-800">
+              <p className="text-[11.5px] font-extrabold text-black leading-snug">
                 {receiptSettings.footerNote}
               </p>
             )}
             {receiptSettings.warrantyPolicy && (
-              <p className="text-[10px] text-zinc-500">
+              <p className="text-[10.5px] font-semibold text-black leading-snug">
                 {receiptSettings.warrantyPolicy}
               </p>
             )}
 
             {receiptSettings.showBarcode && (
-              <div className="pt-2 flex flex-col items-center justify-center gap-0.5 self-center">
-                <div className="flex items-center justify-center gap-[1.5px] h-7 px-2">
+              <div className="pt-2 flex flex-col items-center justify-center gap-1 self-center">
+                <div className="flex items-center justify-center gap-[1.5px] h-8 px-1">
                   {Array.from({ length: 34 }).map((_, i) => (
                     <span
                       key={i}
-                      className="bg-zinc-900 inline-block h-full"
+                      className="thermal-bar bg-black inline-block h-full"
                       style={{
                         width: i % 4 === 0 ? "2.5px" : i % 2 === 0 ? "1.5px" : "1px",
                       }}
                     />
                   ))}
                 </div>
-                <span className="text-[9px] tracking-[0.2em] text-zinc-400">
+                <span className="text-[10.5px] font-bold tracking-[0.14em] text-black">
                   {receipt.invoiceNumber}
                 </span>
               </div>
@@ -415,7 +428,7 @@ export default function PublicDigitalReceiptPage() {
       <div className="no-print w-full max-w-[400px] mt-4 flex items-center justify-center">
         <button
           type="button"
-          onClick={() => window.print()}
+          onClick={handleThermalPrint}
           className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20 transition-all cursor-pointer"
         >
           <Download className="w-4 h-4" />
