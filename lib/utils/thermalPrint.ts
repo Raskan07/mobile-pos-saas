@@ -171,6 +171,7 @@ function buildStandaloneIframeCss(
       padding: 0 !important;
       width: ${printableWidth} !important;
       max-width: ${printableWidth} !important;
+      height: auto !important;
       background: #ffffff !important;
       color: #000000 !important;
       font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
@@ -180,12 +181,30 @@ function buildStandaloneIframeCss(
       font-variant-numeric: tabular-nums !important;
       -webkit-font-smoothing: none !important;
       text-rendering: geometricPrecision !important;
-      overflow: hidden !important;
+      overflow: visible !important;
+      visibility: visible !important;
+    }
+    @media print {
+      html, body, #thermal-print-root, #thermal-print-root * {
+        visibility: visible !important;
+        overflow: visible !important;
+      }
+      html, body {
+        width: ${printableWidth} !important;
+        max-width: ${printableWidth} !important;
+        height: auto !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        background: #ffffff !important;
+      }
     }
     #thermal-print-root {
+      display: block !important;
+      position: static !important;
       width: ${printableWidth} !important;
       max-width: ${printableWidth} !important;
       min-width: 0 !important;
+      height: auto !important;
       margin: 0 !important;
       padding: ${pad} !important;
       background: #ffffff !important;
@@ -193,6 +212,8 @@ function buildStandaloneIframeCss(
       border: none !important;
       border-radius: 0 !important;
       box-shadow: none !important;
+      visibility: visible !important;
+      opacity: 1 !important;
     }
     /* Force 100% pure black on every text & border element to prevent thermal grey dithering */
     #thermal-print-root,
@@ -306,27 +327,45 @@ export function printThermalElement(
       target.replaceWith(span);
     });
 
-    // Copy active document stylesheets (<link rel="stylesheet"> & <style>) so utility classes work
+    // Copy Tailwind / app stylesheets into the iframe, EXCLUDING any page-level
+    // `visibility: hidden` print stylesheets that would otherwise hide `#thermal-print-root`
     const headStyles = Array.from(
       document.querySelectorAll('link[rel="stylesheet"], style')
     )
+      .filter((node) => {
+        if (node.tagName === "STYLE") {
+          const css = node.textContent || "";
+          if (/visibility\s*:\s*hidden/i.test(css)) {
+            return false;
+          }
+        }
+        return true;
+      })
       .map((node) => node.outerHTML)
       .join("\n");
 
+    // Clean up any previous thermal print iframe before creating a fresh one
+    const existingIframe = document.getElementById("skyfox-thermal-print-iframe");
+    if (existingIframe && existingIframe.parentNode) {
+      existingIframe.parentNode.removeChild(existingIframe);
+    }
+
     const iframe = document.createElement("iframe");
+    iframe.id = "skyfox-thermal-print-iframe";
     iframe.setAttribute("aria-hidden", "true");
+    // Keep non-zero layout dimensions offscreen so Chromium renders full height before printing
     iframe.style.position = "fixed";
-    iframe.style.right = "0";
-    iframe.style.bottom = "0";
+    iframe.style.left = "-9999px";
+    iframe.style.top = "0";
     iframe.style.width = paperWidth === "58mm" ? "48mm" : "70mm";
-    iframe.style.height = "0";
+    iframe.style.height = "1200px";
     iframe.style.border = "0";
-    iframe.style.opacity = "0";
     iframe.style.pointerEvents = "none";
     document.body.appendChild(iframe);
 
     const doc = iframe.contentWindow?.document;
-    if (!doc || !iframe.contentWindow) {
+    const printWin = iframe.contentWindow;
+    if (!doc || !printWin) {
       document.body.removeChild(iframe);
       window.print();
       return;
@@ -348,49 +387,61 @@ export function printThermalElement(
 </html>`);
     doc.close();
 
+    const cleanupIframe = () => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    };
+
+    // Keep iframe alive for the ENTIRE duration of Chrome Print Preview;
+    // only remove once the browser fires `afterprint` (or next print call replaces it).
+    printWin.addEventListener("afterprint", cleanupIframe, { once: true });
+
     let printed = false;
     const executePrint = () => {
       if (printed) return;
       printed = true;
       try {
-        iframe.contentWindow?.focus();
-        iframe.contentWindow?.print();
+        printWin.focus();
+        printWin.print();
       } catch {
+        cleanupIframe();
         window.print();
-      } finally {
-        setTimeout(() => {
-          if (iframe.parentNode) {
-            iframe.parentNode.removeChild(iframe);
-          }
-        }, 1500);
       }
     };
 
-    // Wait briefly for stylesheets and any store logo <img> to decode before firing print
+    // Wait for copied stylesheets (<link>) and store logo <img> to load before opening print preview
     const waitForAssets = () => {
-      const imgs = Array.from(doc.images || []);
-      const pending = imgs.filter((img) => !img.complete);
+      const pendingLinks = Array.from(
+        doc.querySelectorAll('link[rel="stylesheet"]')
+      ).filter((link) => !(link as HTMLLinkElement).sheet);
+      const pendingImgs = Array.from(doc.images || []).filter(
+        (img) => !img.complete
+      );
+      const pending: Element[] = [...pendingLinks, ...pendingImgs];
+
       if (pending.length === 0) {
         setTimeout(executePrint, 120);
         return;
       }
+
       let remaining = pending.length;
       const doneOne = () => {
         remaining -= 1;
-        if (remaining <= 0) setTimeout(executePrint, 80);
+        if (remaining <= 0) setTimeout(executePrint, 100);
       };
-      pending.forEach((img) => {
-        img.addEventListener("load", doneOne, { once: true });
-        img.addEventListener("error", doneOne, { once: true });
+      pending.forEach((el) => {
+        el.addEventListener("load", doneOne, { once: true });
+        el.addEventListener("error", doneOne, { once: true });
       });
-      setTimeout(executePrint, 600);
+      setTimeout(executePrint, 800);
     };
 
     if (doc.readyState === "complete") {
       waitForAssets();
     } else {
       iframe.onload = waitForAssets;
-      setTimeout(waitForAssets, 300);
+      setTimeout(waitForAssets, 350);
     }
   } catch {
     window.print();

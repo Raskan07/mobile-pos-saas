@@ -597,8 +597,10 @@ export default function ReceiptModal({
                     </span>
                   </div>
                 )}
-                <div className="thermal-row flex justify-between items-baseline gap-2 text-[14px] font-black text-black pt-1.5 mt-1 border-t-[1.5px] border-black">
-                  <span>TOTAL ({totalItems} items)</span>
+                <div className="thermal-row flex justify-between items-baseline gap-2 text-[13px] font-black text-black pt-1.5 mt-1 border-t-[1.5px] border-black">
+                  <span className="whitespace-nowrap">
+                    TOTAL ({totalItems} {totalItems === 1 ? "item" : "items"})
+                  </span>
                   <span className="shrink-0 whitespace-nowrap">
                     {formatMoney(finalGrandTotal)}
                   </span>
