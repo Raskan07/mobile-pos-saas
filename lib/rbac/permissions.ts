@@ -143,6 +143,22 @@ export const SETTINGS_SUBMENU_REGISTRY: RegisteredSubPermission[] = [
     },
   },
   {
+    id: "settings.stock_settings",
+    subKey: "stock_settings",
+    parentModule: "settings",
+    displayName: "Stock Settings",
+    description: "Configure negative stock overselling rules and reconcile existing negative stock items.",
+    viewParam: "stock",
+    iconName: "Package",
+    defaultAccessByRole: {
+      admin: true,
+      manager: true,
+      partner: false,
+      cashier: false,
+      technician: false,
+    },
+  },
+  {
     id: "settings.profile",
     subKey: "profile",
     parentModule: "settings",

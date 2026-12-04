@@ -49,12 +49,14 @@ import {
   Trash2,
   User,
   ArrowLeftRight,
+  Package,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
 import { useRBAC } from "@/lib/rbac/useRBAC";
 import { SettingsSubPermissionId } from "@/lib/types/user";
 import UserProfileWorkspace from "@/components/settings/UserProfileWorkspace";
 import BillTransferLogsWorkspace from "@/components/settings/BillTransferLogsWorkspace";
+import StockSettingsWorkspace from "@/components/settings/StockSettingsWorkspace";
 import { ReceiptSettings, DEFAULT_RECEIPT_SETTINGS } from "@/lib/types/receiptSettings";
 import {
   getStoredReceiptSettings,
@@ -74,6 +76,7 @@ type ActiveView =
   | "store"
   | "hardware"
   | "tax"
+  | "stock"
   | "audio"
   | "security"
   | "bill_transfer_logs";
@@ -140,6 +143,7 @@ export default function ShopSettingsPage() {
         "store",
         "hardware",
         "tax",
+        "stock",
         "audio",
         "security",
         "bill_transfer_logs",
@@ -310,6 +314,7 @@ export default function ShopSettingsPage() {
     { id: "store", subKey: "store_profile", label: "Store Profile", icon: Store },
     { id: "hardware", subKey: "hardware_printer", label: "Hardware & Printers", icon: Printer },
     { id: "tax", subKey: "currency", label: "Tax & Currency", icon: Percent },
+    { id: "stock", subKey: "stock_settings", label: "Stock Settings", icon: Package },
     { id: "audio", subKey: "audio_scanner", label: "Audio & Scanner", icon: Volume2 },
     { id: "security", subKey: "security_lock", label: "Security & Lock", icon: ShieldCheck },
     {
@@ -1453,6 +1458,16 @@ export default function ShopSettingsPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────────────────── */}
+      {/* 5B. STOCK SETTINGS & NEGATIVE STOCK CLEANUP SUBVIEW                   */}
+      {/* ────────────────────────────────────────────────────────────────────── */}
+      {activeView === "stock" && (
+        <StockSettingsWorkspace
+          onBack={() => handleSelectView("menu")}
+          showToast={showToast}
+        />
       )}
 
       {/* ────────────────────────────────────────────────────────────────────── */}

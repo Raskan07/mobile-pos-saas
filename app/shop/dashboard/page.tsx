@@ -38,6 +38,7 @@ import {
   ArrowLeftRight,
   Monitor,
   Printer,
+  AlertTriangle,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
 import {
@@ -70,6 +71,16 @@ import {
   priceCartLines,
   roundMoney,
 } from "@/lib/promotions/engine";
+import {
+  getCachedStockSettings,
+  subscribeToStockSettings,
+} from "@/lib/services/stockSettingsService";
+import {
+  canIncreaseQuantity,
+  isProductCardOutOfStock,
+  isStockBlocked,
+  type StockShortage,
+} from "@/lib/stock/oversellPolicy";
 import ProductImage from "./ProductImage";
 import PaymentModal from "./PaymentModal";
 import ReceiptModal from "./ReceiptModal";
@@ -449,6 +460,26 @@ export default function ShopDashboardPOS() {
   const [shopPromotions, setShopPromotions] = useState<Promotion[]>([]);
   const [promoClockMs, setPromoClockMs] = useState<number>(() => Date.now());
   const [variantPickerProduct, setVariantPickerProduct] = useState<Product | null>(null);
+  const [allowNegativeStock, setAllowNegativeStock] = useState<boolean>(false);
+  const [stockAlertToast, setStockAlertToast] = useState<string | null>(null);
+  const stockAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const notifyStockLimit = (message: string) => {
+    setStockAlertToast(message);
+    if (stockAlertTimerRef.current) clearTimeout(stockAlertTimerRef.current);
+    stockAlertTimerRef.current = setTimeout(() => setStockAlertToast(null), 4000);
+  };
+
+  // Real-time Stock Settings listener (shop default + branch override; default allowNegativeStock = false)
+  useEffect(() => {
+    if (!shop?.shopId) return;
+    const cached = getCachedStockSettings(shop.shopId, activeBranchId);
+    setAllowNegativeStock(Boolean(cached.allowNegativeStock));
+    const unsub = subscribeToStockSettings(shop.shopId, activeBranchId, (settings) => {
+      setAllowNegativeStock(Boolean(settings.allowNegativeStock));
+    });
+    return () => unsub();
+  }, [shop?.shopId, activeBranchId]);
 
   // Real-time shop-scoped promotions listener + 15s schedule tick
   useEffect(() => {
@@ -552,15 +583,53 @@ export default function ShopDashboardPOS() {
   }, []);
 
 
+  // Resolve live available stock for a cart item from the latest catalog state
+  const getLiveStockForCartItem = (item: CartItem): number => {
+    const liveProd = products.find((p) => p.id === item.product.id);
+    if (!liveProd) return Number(item.product.stock ?? 0);
+    if (item.variantId && liveProd.variants && liveProd.variants.length > 0) {
+      const liveVariant = liveProd.variants.find((v) => v.id === item.variantId);
+      if (liveVariant) return Number(liveVariant.stockQuantity ?? 0);
+    }
+    return Number(liveProd.stock ?? 0);
+  };
+
   // Cart operations (supports both single products and specific product variants)
   const addProductOrVariantToCart = (product: Product, chosenVariant?: ProductVariant) => {
-    setAddedAnimationId(product.id);
-    setTimeout(() => setAddedAnimationId(null), 300);
-
     const variantId = chosenVariant?.id || product.variantId;
     const variantLabel = chosenVariant
       ? [chosenVariant.size, chosenVariant.color].filter(Boolean).join(" / ") || chosenVariant.sku
       : product.variant;
+    const availableStock = chosenVariant
+      ? Number(chosenVariant.stockQuantity ?? 0)
+      : Number(product.stock ?? 0);
+
+    const targetKey = getCartLineKey(product.id, variantId);
+    const existingLine = cart.find(
+      (item) => getCartLineKey(item.product.id, item.variantId) === targetKey
+    );
+    const existingQty = existingLine ? existingLine.quantity : 0;
+
+    if (!allowNegativeStock) {
+      if (availableStock <= 0) {
+        notifyStockLimit(
+          `${product.name}${variantLabel ? ` (${variantLabel})` : ""} is out of stock.`
+        );
+        return;
+      }
+      if (!canIncreaseQuantity(existingQty, availableStock, allowNegativeStock, 1)) {
+        notifyStockLimit(
+          `Only ${availableStock} in stock for ${product.name}${
+            variantLabel ? ` (${variantLabel})` : ""
+          }.`
+        );
+        return;
+      }
+    }
+
+    setAddedAnimationId(product.id);
+    setTimeout(() => setAddedAnimationId(null), 300);
+
     const lineProduct: Product = chosenVariant
       ? {
           ...product,
@@ -568,19 +637,23 @@ export default function ShopDashboardPOS() {
           costPrice: chosenVariant.costPrice ?? product.costPrice,
           sku: chosenVariant.sku || product.sku,
           barcode: chosenVariant.barcode || product.barcode,
-          stock: chosenVariant.stockQuantity ?? product.stock,
+          stock: availableStock,
           variant: variantLabel,
           variantId,
         }
       : product;
-
-    const targetKey = getCartLineKey(lineProduct.id, variantId);
 
     setCart((prev) => {
       const existing = prev.find(
         (item) => getCartLineKey(item.product.id, item.variantId) === targetKey
       );
       if (existing) {
+        if (
+          !allowNegativeStock &&
+          !canIncreaseQuantity(existing.quantity, availableStock, allowNegativeStock, 1)
+        ) {
+          return prev;
+        }
         return prev.map((item) =>
           getCartLineKey(item.product.id, item.variantId) === targetKey
             ? { ...item, quantity: item.quantity + 1 }
@@ -600,6 +673,10 @@ export default function ShopDashboardPOS() {
   };
 
   const addToCart = (product: Product) => {
+    if (isProductCardOutOfStock(product, allowNegativeStock)) {
+      notifyStockLimit(`${product.name} is out of stock.`);
+      return;
+    }
     if (product.variants && product.variants.length > 0 && !product.variantId) {
       setVariantPickerProduct(product);
       return;
@@ -613,6 +690,15 @@ export default function ShopDashboardPOS() {
         .map((item) => {
           const itemKey = getCartLineKey(item.product.id, item.variantId);
           if (itemKey === lineKeyOrProductId || item.product.id === lineKeyOrProductId) {
+            if (delta > 0 && !allowNegativeStock) {
+              const liveStock = getLiveStockForCartItem(item);
+              if (!canIncreaseQuantity(item.quantity, liveStock, allowNegativeStock, delta)) {
+                notifyStockLimit(
+                  `Cannot exceed available stock (${Math.max(0, liveStock)}) for ${item.product.name}.`
+                );
+                return item;
+              }
+            }
             const newQty = item.quantity + delta;
             return newQty > 0 ? { ...item, quantity: newQty } : null;
           }
@@ -906,8 +992,9 @@ export default function ShopDashboardPOS() {
             }
           : undefined;
 
-      // 2. Persist to Firestore via salesService
-      const savedSale = await createSaleRecord(shop.shopId, {
+      // 2. Authoritative Server-Side Stock Validation + Atomic Sale Persistence (`POST /api/sales`)
+      //    Server re-checks live Firestore stock inside a transaction and rejects oversells before deducting anything.
+      const salePayload = {
         shopId: shop.shopId,
         shopName: shop.shopName,
         branchId: shopAuth?.activeBranchId || "main",
@@ -941,16 +1028,79 @@ export default function ShopDashboardPOS() {
               },
             }
           : {}),
+      };
+
+      const apiRes = await fetch("/api/sales", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(salePayload),
       });
 
-      // Optimistically update local product stock immediately
+      const apiJson = (await apiRes.json().catch(() => ({}))) as {
+        sale?: SaleRecord;
+        updatedStocks?: Array<{
+          productId: string;
+          stockQuantity: number;
+          variants?: ProductVariant[];
+        }>;
+        error?: string;
+        code?: string;
+        shortages?: StockShortage[];
+      };
+
+      if (!apiRes.ok || !apiJson.sale) {
+        // Sync real server stock counts back into POS cards if stock shortage occurred
+        if (apiJson.shortages && apiJson.shortages.length > 0) {
+          setProducts((prev) =>
+            prev.map((prod) => {
+              const matching = apiJson.shortages!.filter((s) => s.productId === prod.id);
+              if (matching.length === 0) return prod;
+              let nextStock = prod.stock;
+              let nextVariants = prod.variants ? prod.variants.map((v) => ({ ...v })) : prod.variants;
+              for (const s of matching) {
+                if (s.variantId && nextVariants) {
+                  nextVariants = nextVariants.map((v) =>
+                    v.id === s.variantId ? { ...v, stockQuantity: s.currentStock } : v
+                  );
+                } else {
+                  nextStock = s.currentStock;
+                }
+              }
+              return { ...prod, stock: nextStock, variants: nextVariants };
+            })
+          );
+          setIsPaymentModalOpen(false);
+          const msg = apiJson.error || "Insufficient stock to complete this sale.";
+          notifyStockLimit(msg);
+          alert(msg);
+          return;
+        }
+        throw new Error(apiJson.error || "Failed to complete sale on server.");
+      }
+
+      const savedSale = apiJson.sale;
+
+      // Sync exact post-sale stock counts returned by the server transaction
+      const serverStockMap = new Map(
+        (apiJson.updatedStocks || []).map((u) => [u.productId, u])
+      );
       setProducts((prev) =>
         prev.map((prod) => {
-          const soldItem = cart.find((ci) => ci.product.id === prod.id);
-          if (!soldItem) return prod;
+          const updated = serverStockMap.get(prod.id);
+          if (updated) {
+            return {
+              ...prod,
+              stock: updated.stockQuantity,
+              ...(updated.variants ? { variants: updated.variants } : {}),
+            };
+          }
+          const soldQty = cart
+            .filter((ci) => ci.product.id === prod.id)
+            .reduce((acc, ci) => acc + ci.quantity, 0);
+          if (soldQty === 0) return prod;
           return {
             ...prod,
-            stock: Math.max(0, prod.stock - soldItem.quantity),
+            stock: prod.stock - soldQty,
           };
         })
       );
@@ -1230,6 +1380,15 @@ export default function ShopDashboardPOS() {
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2">
                   {filteredProducts.map((prod) => {
                     const isJustAdded = addedAnimationId === prod.id;
+                    const cardOutOfStock = isProductCardOutOfStock(prod, allowNegativeStock);
+                    const simpleCartQty = prod.hasVariants
+                      ? 0
+                      : cart.find((c) => c.product.id === prod.id && !c.variantId)?.quantity || 0;
+                    const cardPlusDisabled =
+                      cardOutOfStock ||
+                      (!allowNegativeStock &&
+                        !prod.hasVariants &&
+                        !canIncreaseQuantity(simpleCartQty, prod.stock, allowNegativeStock, 1));
                     const cardPromo =
                       shopPromotions.length > 0
                         ? findBestPromotionForLine(
@@ -1251,16 +1410,26 @@ export default function ShopDashboardPOS() {
                     return (
                       <div
                         key={prod.id}
-                        onClick={() => addToCart(prod)}
-                        className={`group relative p-2 rounded-xl bg-[#11131d]/70 hover:bg-[#151724]/90 backdrop-blur-xl border transition-all duration-150 active:scale-[0.98] cursor-pointer flex flex-col justify-between h-[116px] shadow-sm hover:shadow-xl hover:shadow-zinc-900/20 ${
-                          cardPromo
-                            ? "border-emerald-500/30 hover:border-emerald-400/50"
-                            : "border-white/[0.07] hover:border-zinc-500/40"
+                        onClick={() => {
+                          if (cardOutOfStock) return;
+                          addToCart(prod);
+                        }}
+                        aria-disabled={cardOutOfStock}
+                        className={`group relative p-2 rounded-xl backdrop-blur-xl border transition-all duration-150 flex flex-col justify-between h-[116px] shadow-sm ${
+                          cardOutOfStock
+                            ? "bg-[#11131d]/45 border-rose-500/25 opacity-65 cursor-not-allowed"
+                            : cardPromo
+                            ? "bg-[#11131d]/70 hover:bg-[#151724]/90 border-emerald-500/30 hover:border-emerald-400/50 active:scale-[0.98] cursor-pointer hover:shadow-xl hover:shadow-zinc-900/20"
+                            : "bg-[#11131d]/70 hover:bg-[#151724]/90 border-white/[0.07] hover:border-zinc-500/40 active:scale-[0.98] cursor-pointer hover:shadow-xl hover:shadow-zinc-900/20"
                         } ${isJustAdded ? "ring-2 ring-zinc-400 scale-[0.98]" : ""}`}
                       >
                         {/* Top Badges */}
                         <div className="flex justify-between items-start w-full leading-none gap-1">
-                          {cardPromo ? (
+                          {cardOutOfStock ? (
+                            <span className="text-[7px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 truncate">
+                              Out of stock
+                            </span>
+                          ) : cardPromo ? (
                             <span
                               className="text-[7px] font-mono font-bold px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 truncate max-w-[75%]"
                               title={`${cardPromo.promotionName}: ${cardPromo.discountLabel}`}
@@ -1276,7 +1445,11 @@ export default function ShopDashboardPOS() {
                               #{prod.barcode.slice(-4)}
                             </span>
                           )}
-                          <span className="text-[7px] font-mono text-zinc-500 shrink-0">
+                          <span
+                            className={`text-[7px] font-mono shrink-0 ${
+                              prod.stock <= 0 ? "text-rose-400 font-bold" : "text-zinc-500"
+                            }`}
+                          >
                             {prod.stock} stk
                           </span>
                         </div>
@@ -1308,15 +1481,27 @@ export default function ShopDashboardPOS() {
                             )}
                           </div>
 
-                          {/* Plus Add Button */}
+                          {/* Plus Add Button (disabled when out of stock or max available in bill) */}
                           <button
                             type="button"
+                            disabled={cardPlusDisabled}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (cardPlusDisabled) return;
                               addToCart(prod);
                             }}
-                            className="w-5 h-5 rounded-md bg-white/[0.06] group-hover:bg-zinc-600 text-zinc-300 group-hover:text-white border border-white/[0.1] group-hover:border-zinc-500 flex items-center justify-center transition-all shrink-0 cursor-pointer shadow-sm"
-                            title="Add to bill"
+                            className={`w-5 h-5 rounded-md border flex items-center justify-center transition-all shrink-0 shadow-sm ${
+                              cardPlusDisabled
+                                ? "bg-white/[0.02] border-white/[0.06] text-zinc-600 opacity-40 cursor-not-allowed"
+                                : "bg-white/[0.06] group-hover:bg-zinc-600 text-zinc-300 group-hover:text-white border-white/[0.1] group-hover:border-zinc-500 cursor-pointer"
+                            }`}
+                            title={
+                              cardOutOfStock
+                                ? "Out of stock"
+                                : cardPlusDisabled
+                                ? `Max available stock (${Math.max(0, prod.stock)}) in bill`
+                                : "Add to bill"
+                            }
                           >
                             <Plus className="w-2.5 h-2.5" />
                           </button>
@@ -1486,25 +1671,51 @@ export default function ShopDashboardPOS() {
 
                           {/* Quantity Stepper + Per-Product Discount Pill */}
                           <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => updateQuantity(lineKey, -1)}
-                                className="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-zinc-300 flex items-center justify-center text-xs transition-colors cursor-pointer"
-                              >
-                                <Minus className="w-3 h-3" />
-                              </button>
-                              <span className="text-xs font-mono font-bold text-white px-1">
-                                {item.quantity}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => updateQuantity(lineKey, 1)}
-                                className="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-zinc-300 flex items-center justify-center text-xs transition-colors cursor-pointer"
-                              >
-                                <Plus className="w-3 h-3" />
-                              </button>
-                            </div>
+                            {(() => {
+                              const liveStock = getLiveStockForCartItem(item);
+                              const canPlus = canIncreaseQuantity(
+                                item.quantity,
+                                liveStock,
+                                allowNegativeStock,
+                                1
+                              );
+                              return (
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => updateQuantity(lineKey, -1)}
+                                    className="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-zinc-300 flex items-center justify-center text-xs transition-colors cursor-pointer"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                  <span className="text-xs font-mono font-bold text-white px-1">
+                                    {item.quantity}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={!canPlus}
+                                    onClick={() => updateQuantity(lineKey, 1)}
+                                    className={`w-5 h-5 rounded-md flex items-center justify-center text-xs transition-colors ${
+                                      canPlus
+                                        ? "bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-zinc-300 cursor-pointer"
+                                        : "bg-white/[0.03] text-zinc-600 opacity-40 cursor-not-allowed"
+                                    }`}
+                                    title={
+                                      canPlus
+                                        ? "Increase quantity"
+                                        : `Max available stock reached (${Math.max(0, liveStock)} available)`
+                                    }
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                  {!allowNegativeStock && !canPlus && (
+                                    <span className="text-[9px] font-mono text-amber-400">
+                                      Max {Math.max(0, liveStock)}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
 
                             {canDiscount && (
                               <button
@@ -2560,6 +2771,18 @@ export default function ShopDashboardPOS() {
               {(variantPickerProduct.variants || []).map((v) => {
                 const vLabel =
                   [v.size, v.color].filter(Boolean).join(" / ") || v.sku;
+                const vStock = Number(v.stockQuantity ?? 0);
+                const vOutOfStock = isStockBlocked(vStock, allowNegativeStock);
+                const vCartQty =
+                  cart.find(
+                    (c) =>
+                      getCartLineKey(c.product.id, c.variantId) ===
+                      getCartLineKey(variantPickerProduct.id, v.id)
+                  )?.quantity || 0;
+                const vAtLimit =
+                  !allowNegativeStock &&
+                  !canIncreaseQuantity(vCartQty, vStock, allowNegativeStock, 1);
+                const vDisabled = vOutOfStock || vAtLimit;
                 const vPromo = findBestPromotionForLine(
                   {
                     lineKey: `${variantPickerProduct.id}__${v.id}`,
@@ -2579,16 +2802,37 @@ export default function ShopDashboardPOS() {
                   <button
                     key={v.id}
                     type="button"
+                    disabled={vDisabled}
                     onClick={() => {
+                      if (vDisabled) return;
                       addProductOrVariantToCart(variantPickerProduct, v);
                       setVariantPickerProduct(null);
                     }}
-                    className="w-full p-3 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 flex items-center justify-between text-left cursor-pointer"
+                    className={`w-full p-3 rounded-xl border flex items-center justify-between text-left transition-all ${
+                      vDisabled
+                        ? "bg-white/[0.015] border-rose-500/20 opacity-55 cursor-not-allowed"
+                        : "bg-white/[0.03] hover:bg-white/[0.07] border-white/10 cursor-pointer"
+                    }`}
                   >
                     <div>
-                      <div className="text-xs font-bold text-white">{vLabel}</div>
-                      <div className="text-[10px] text-zinc-400 font-mono">
-                        SKU: {v.sku} • {v.stockQuantity} in stock
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold text-white">{vLabel}</span>
+                        {vOutOfStock ? (
+                          <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35">
+                            Out of stock
+                          </span>
+                        ) : vAtLimit ? (
+                          <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                            Max in bill
+                          </span>
+                        ) : null}
+                      </div>
+                      <div
+                        className={`text-[10px] font-mono ${
+                          vStock <= 0 ? "text-rose-400" : "text-zinc-400"
+                        }`}
+                      >
+                        SKU: {v.sku} • {vStock} in stock
                       </div>
                       {vPromo && (
                         <div className="text-[10px] text-emerald-300 mt-0.5">
@@ -2625,6 +2869,14 @@ export default function ShopDashboardPOS() {
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full bg-[#111422]/95 border border-indigo-500/40 text-white text-xs font-semibold shadow-2xl flex items-center gap-2 backdrop-blur animate-in fade-in duration-150">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{transferToast}</span>
+        </div>
+      )}
+
+      {/* 10. Stock Limit / Out-of-Stock Guard Toast */}
+      {stockAlertToast && (
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full bg-[#1a1014]/95 border border-rose-500/45 text-rose-100 text-xs font-semibold shadow-2xl flex items-center gap-2 backdrop-blur animate-in fade-in duration-150">
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          <span>{stockAlertToast}</span>
         </div>
       )}
     </div>

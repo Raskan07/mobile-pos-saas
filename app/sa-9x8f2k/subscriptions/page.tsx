@@ -42,8 +42,11 @@ import {
   Wallet,
   Receipt,
   Store,
+  FileText,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
+import { ShopAgreementModal } from "@/components/subscriptions/ShopAgreementModal";
+import { ShopInfoDetailModal } from "@/components/subscriptions/ShopInfoDetailModal";
 import { Shop } from "@/lib/types/shop";
 import { subscribeToShops } from "@/lib/services/shopService";
 import {
@@ -82,6 +85,8 @@ export default function RootSubscriptionsPage() {
   const [statusFilter, setStatusFilter] = useState<ShopStatusFilter>("all");
 
   // Modals State
+  const [inspectingShopId, setInspectingShopId] = useState<string | null>(null);
+  const [agreementShopId, setAgreementShopId] = useState<string | null>(null);
   const [managingShopId, setManagingShopId] = useState<string | null>(null);
   const [paymentModalShop, setPaymentModalShop] = useState<Shop | null>(null);
   const [suspendingShop, setSuspendingShop] = useState<Shop | null>(null);
@@ -155,44 +160,15 @@ export default function RootSubscriptionsPage() {
     [shopsWithSubscriptions, managingShopId]
   );
 
-  const kpis = useMemo(() => {
-    let mrr = 0;
-    let activeCount = 0;
-    let graceCount = 0;
-    let suspendedCount = 0;
-    let foundingCount = 0;
-    let totalCollected = 0;
+  const inspectingShopEntry = useMemo(
+    () => shopsWithSubscriptions.find((x) => x.shop.shopId === inspectingShopId) || null,
+    [shopsWithSubscriptions, inspectingShopId]
+  );
 
-    for (const { sub } of shopsWithSubscriptions) {
-      if (sub.status === "active" || sub.status === "trial") {
-        activeCount++;
-        mrr +=
-          sub.billingCycle === "annual"
-            ? Math.round(sub.effectiveBillingAmount / 12)
-            : sub.effectiveBillingAmount;
-      } else if (sub.status === "grace_period") {
-        graceCount++;
-        mrr +=
-          sub.billingCycle === "annual"
-            ? Math.round(sub.effectiveBillingAmount / 12)
-            : sub.effectiveBillingAmount;
-      } else if (sub.status === "suspended") {
-        suspendedCount++;
-      }
-      if (sub.isFoundingCustomer) foundingCount++;
-      totalCollected += sub.totalPaidAmount || 0;
-    }
-
-    return {
-      mrr,
-      activeCount,
-      graceCount,
-      suspendedCount,
-      foundingCount,
-      totalCollected,
-      currency: defaultPlan?.currency || "LKR",
-    };
-  }, [shopsWithSubscriptions, defaultPlan]);
+  const agreementShopEntry = useMemo(
+    () => shopsWithSubscriptions.find((x) => x.shop.shopId === agreementShopId) || null,
+    [shopsWithSubscriptions, agreementShopId]
+  );
 
   const handleRunLifecycleSweep = async () => {
     setIsRunningSweep(true);
@@ -217,61 +193,42 @@ export default function RootSubscriptionsPage() {
       )}
 
       {/* Full-Width Natural Scroll Container */}
-      <div className="flex-1 overflow-y-auto p-5 sm:p-7 max-w-7xl mx-auto w-full space-y-6">
-        {/* ── Top Bar ── */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div className="w-11 h-11 rounded-2xl bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400 shrink-0">
-              <CreditCard className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h1 className="text-lg sm:text-xl font-bold text-white tracking-tight">
-                  Subscription Studio
-                </h1>
-                <span className="text-[10px] font-mono px-2.5 py-0.5 rounded-full bg-orange-500/15 border border-orange-500/30 text-orange-300 font-semibold">
-                  Isolated by ShopID
-                </span>
-              </div>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Manage shop plans, Founding Customer pricing, storage/branch/user limits, feature toggles, and iOS suspension alerts
-              </p>
-            </div>
+      <div className="flex-1 overflow-y-auto px-5 py-4 sm:px-7 sm:py-5 max-w-7xl mx-auto w-full space-y-3.5">
+        {/* ── Compact Controls Bar (Title, description & KPI cards removed) ── */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center p-1 rounded-xl bg-black/50 border border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setActiveView("shops")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeView === "shops"
+                  ? "bg-orange-500 text-zinc-950 font-bold"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              <Store className="w-3.5 h-3.5" />
+              <span>Shops ({shops.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView("plans")}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeView === "plans"
+                  ? "bg-orange-500 text-zinc-950 font-bold"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Plans & Pricing ({plans.length})</span>
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center p-1 rounded-xl bg-black/50 border border-white/[0.08]">
-              <button
-                type="button"
-                onClick={() => setActiveView("shops")}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
-                  activeView === "shops"
-                    ? "bg-orange-500 text-zinc-950 font-bold"
-                    : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                <Store className="w-3.5 h-3.5" />
-                <span>Shops ({shops.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveView("plans")}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
-                  activeView === "plans"
-                    ? "bg-orange-500 text-zinc-950 font-bold"
-                    : "text-zinc-400 hover:text-white"
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>Plans & Pricing ({plans.length})</span>
-              </button>
-            </div>
-
             <button
               type="button"
               onClick={handleRunLifecycleSweep}
               disabled={isRunningSweep}
-              className="px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 text-orange-400 ${isRunningSweep ? "animate-spin" : ""}`}
@@ -304,145 +261,42 @@ export default function RootSubscriptionsPage() {
                 });
                 setIsPlanModalOpen(true);
               }}
-              className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg shadow-orange-500/20"
+              className="px-3.5 py-1.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg shadow-orange-500/20"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-3.5 h-3.5" />
               <span>New Plan</span>
             </button>
           </div>
         </div>
 
-        {/* ── 4 Clean KPI Cards ── */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveView("shops");
-              setStatusFilter("all");
-            }}
-            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
-              statusFilter === "all" && activeView === "shops"
-                ? "bg-white/[0.06] border-orange-500/40"
-                : "bg-white/[0.025] hover:bg-white/[0.04] border-white/[0.07]"
-            }`}
-          >
-            <div className="flex items-center justify-between text-xs text-zinc-400">
-              <span>Monthly Recurring (MRR)</span>
-              <DollarSign className="w-4 h-4 text-orange-400" />
-            </div>
-            <div className="text-xl font-black font-mono text-white mt-1.5">
-              {kpis.currency} {kpis.mrr.toLocaleString()}
-            </div>
-            <div className="text-[11px] text-zinc-400 mt-1 flex items-center justify-between">
-              <span>Collected: {kpis.currency} {kpis.totalCollected.toLocaleString()}</span>
-              <span className="text-orange-300 font-semibold">{shops.length} Shops</span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveView("shops");
-              setStatusFilter("active");
-            }}
-            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
-              statusFilter === "active" && activeView === "shops"
-                ? "bg-emerald-500/15 border-emerald-500/45"
-                : "bg-emerald-500/[0.05] hover:bg-emerald-500/10 border-emerald-500/20"
-            }`}
-          >
-            <div className="flex items-center justify-between text-xs text-emerald-300">
-              <span>Active Subscriptions</span>
-              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-            </div>
-            <div className="text-xl font-black font-mono text-emerald-300 mt-1.5">
-              {kpis.activeCount}
-            </div>
-            <div className="text-[11px] text-emerald-400/75 mt-1">
-              In good billing standing
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveView("shops");
-              setStatusFilter(kpis.suspendedCount > 0 ? "suspended" : "grace_period");
-            }}
-            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
-              (statusFilter === "grace_period" || statusFilter === "suspended") &&
-              activeView === "shops"
-                ? "bg-amber-500/15 border-amber-500/45"
-                : "bg-amber-500/[0.05] hover:bg-amber-500/10 border-amber-500/20"
-            }`}
-          >
-            <div className="flex items-center justify-between text-xs text-amber-300">
-              <span>Grace Period / Suspended</span>
-              <Clock className="w-4 h-4 text-amber-400" />
-            </div>
-            <div className="text-xl font-black font-mono text-white mt-1.5 flex items-center gap-2">
-              <span className="text-amber-300">{kpis.graceCount} Grace</span>
-              <span className="text-zinc-600">/</span>
-              <span className="text-rose-400">{kpis.suspendedCount} Susp.</span>
-            </div>
-            <div className="text-[11px] text-amber-300/75 mt-1">
-              iOS message delivered on suspend
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveView("shops");
-              setStatusFilter("founding");
-            }}
-            className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
-              statusFilter === "founding" && activeView === "shops"
-                ? "bg-orange-500/20 border-orange-500/50"
-                : "bg-orange-500/[0.07] hover:bg-orange-500/12 border-orange-500/25"
-            }`}
-          >
-            <div className="flex items-center justify-between text-xs text-orange-300">
-              <span>Founding Customers</span>
-              <Crown className="w-4 h-4 text-orange-400" />
-            </div>
-            <div className="text-xl font-black font-mono text-orange-300 mt-1.5">
-              {kpis.foundingCount} Shops
-            </div>
-            <div className="text-[11px] text-orange-300/75 mt-1">
-              Locked-in lifetime discount
-            </div>
-          </button>
-        </div>
-
         {/* ========================================================================
-            VIEW 1: MODERN, CLEAN SHOP SUBSCRIPTIONS WORKSPACE
+            VIEW 1: COMPACT CLICKABLE SHOP SUBSCRIPTION CARDS
            ======================================================================== */}
         {activeView === "shops" && (
-          <div className="space-y-4">
-            {/* Search & Filter Controls Bar */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-white/[0.025] border border-white/[0.08]">
+          <div className="space-y-2.5">
+            {/* Compact Search & Filter Bar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-white/[0.025] border border-white/[0.08]">
               <div className="relative flex-1 max-w-md">
-                <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search by shopId, shop name, owner, or plan..."
-                  className="w-full pl-9 pr-8 py-2 rounded-xl bg-black/50 border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500/50"
+                  className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-black/50 border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500/50"
                 />
                 {searchQuery && (
                   <button
                     type="button"
                     onClick={() => setSearchQuery("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex items-center gap-1 flex-wrap">
                 {(
                   [
                     { id: "all", label: "All Shops" },
@@ -456,7 +310,7 @@ export default function RootSubscriptionsPage() {
                     key={tab.id}
                     type="button"
                     onClick={() => setStatusFilter(tab.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
                       statusFilter === tab.id
                         ? "bg-orange-500 text-zinc-950 font-bold"
                         : "bg-white/[0.04] text-zinc-400 hover:text-white"
@@ -468,188 +322,176 @@ export default function RootSubscriptionsPage() {
               </div>
             </div>
 
-            {/* Clean Task-Oriented Shop Cards */}
+            {/* 50%-Reduced Compact Shop Cards (Click card for full shop info) */}
             {loading ? (
-              <div className="p-12 text-center text-xs text-zinc-500">
+              <div className="p-10 text-center text-xs text-zinc-500">
                 Loading isolated shop subscriptions...
               </div>
             ) : filteredShops.length === 0 ? (
-              <div className="p-12 text-center rounded-2xl bg-white/[0.02] border border-white/[0.07] text-xs text-zinc-400">
+              <div className="p-10 text-center rounded-xl bg-white/[0.02] border border-white/[0.07] text-xs text-zinc-400">
                 No shops match the current filter.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-2">
                 {filteredShops.map(({ shop, sub }) => {
                   const enabledFeaturesCount = SUBSCRIPTION_FEATURE_CATALOG.filter(
                     (f) => sub.effectiveFeatures?.[f.key] !== false
                   ).length;
-                  const activePlan =
-                    plans.find((p) => p.planId === sub.planId) || defaultPlan;
 
                   return (
                     <div
                       key={shop.shopId}
-                      className="p-5 rounded-2xl bg-white/[0.025] hover:bg-white/[0.04] border border-white/[0.08] transition-all flex flex-col xl:flex-row xl:items-center justify-between gap-4"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setInspectingShopId(shop.shopId)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setInspectingShopId(shop.shopId);
+                        }
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-white/[0.025] hover:bg-white/[0.05] border border-white/[0.08] hover:border-orange-500/30 transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 cursor-pointer group/card"
                     >
-                      {/* Left: Shop Name, ShopID, Status & 1-Click Founding Rate Pill */}
-                      <div className="space-y-2 min-w-[260px]">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <h3 className="text-base font-bold text-white">{shop.shopName}</h3>
-                          <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-md bg-white/[0.07] border border-white/[0.12] text-orange-300 font-bold">
+                      {/* Left: Shop Name, ShopID, Status & Compact Meta Line */}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-sm font-bold text-white group-hover/card:text-orange-200 transition-colors truncate">
+                            {shop.shopName}
+                          </h3>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/[0.07] border border-white/[0.12] text-orange-300 font-bold">
                             {shop.shopId}
                           </span>
 
                           {sub.status === "active" || sub.status === "trial" ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                              <CheckCircle2 className="w-3 h-3" />
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              <CheckCircle2 className="w-2.5 h-2.5" />
                               ACTIVE
                             </span>
                           ) : sub.status === "grace_period" ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                              <Clock className="w-3 h-3" />
-                              GRACE PERIOD
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                              <Clock className="w-2.5 h-2.5" />
+                              GRACE
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
-                              <XCircle className="w-3 h-3" />
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                              <XCircle className="w-2.5 h-2.5" />
                               SUSPENDED
                             </span>
                           )}
 
-                          {/* 1-Click Founding Customer Pricing Toggle Pill */}
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (!activePlan) return;
-                              const nextFounding = !sub.isFoundingCustomer;
-                              await updateShopSubscriptionConfiguration({
-                                shop,
-                                plan: activePlan,
-                                isFoundingCustomer: nextFounding,
-                              });
-                              showToast(
-                                `${nextFounding ? "Enabled" : "Disabled"} Founding Customer pricing for ${shop.shopId}.`,
-                                "info"
-                              );
-                            }}
-                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border transition-all cursor-pointer ${
-                              sub.isFoundingCustomer
-                                ? "bg-orange-500/20 text-orange-300 border-orange-500/45"
-                                : "bg-white/[0.04] text-zinc-400 hover:text-white border-white/10"
-                            }`}
-                            title="Click to toggle Founding Customer Lifetime Rate"
-                          >
-                            <Crown className="w-3 h-3 text-orange-400" />
-                            <span>
-                              {sub.isFoundingCustomer ? "Founding Rate Locked" : "Enable Founding Rate"}
+                          {sub.isFoundingCustomer && (
+                            <span
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold bg-orange-500/20 text-orange-300 border border-orange-500/40"
+                              title="Founding Customer Lifetime Rate"
+                            >
+                              <Crown className="w-2.5 h-2.5 text-orange-400" />
+                              Founding
                             </span>
-                          </button>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-3 text-xs text-zinc-400 flex-wrap">
-                          <span>Owner: <strong className="text-zinc-200">{shop.ownerName}</strong></span>
-                          <span>•</span>
+                        <div className="flex items-center gap-2 text-[11px] text-zinc-400 flex-wrap">
                           <span>
-                            Plan: <strong className="text-white">{sub.planName}</strong>
+                            <strong className="text-zinc-200 font-medium">{shop.ownerName}</strong>
                           </span>
-                          <span>•</span>
+                          <span className="text-zinc-600">·</span>
                           <span>
-                            Billing:{" "}
-                            <strong className="text-orange-300 font-mono">
-                              {sub.currency} {sub.effectiveBillingAmount.toLocaleString()}/
-                              {sub.billingCycle === "annual" ? "yr" : "mo"}
-                            </strong>
+                            <strong className="text-zinc-200 font-medium">{sub.planName}</strong>
                           </span>
-                          <span>•</span>
-                          <span>
-                            Due:{" "}
-                            <strong className="text-zinc-200 font-mono">
-                              {new Date(sub.currentPeriodEnd).toLocaleDateString()}
-                            </strong>
+                          <span className="text-zinc-600">·</span>
+                          <span className="text-orange-300 font-mono font-semibold">
+                            {sub.currency} {sub.effectiveBillingAmount.toLocaleString()}/
+                            {sub.billingCycle === "annual" ? "yr" : "mo"}
+                          </span>
+                          <span className="text-zinc-600">·</span>
+                          <span className="font-mono text-zinc-300">
+                            Due {new Date(sub.currentPeriodEnd).toLocaleDateString()}
                           </span>
                         </div>
                       </div>
 
-                      {/* Middle: Clean Single-Line Quota Pills */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/40 border border-white/[0.07] text-xs font-mono text-zinc-200">
-                          <HardDrive className="w-3.5 h-3.5 text-orange-400" />
+                      {/* Middle: Compact Single-Row Resource Metrics */}
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-white/[0.07] text-[11px] font-mono text-zinc-300">
+                          <HardDrive className="w-3 h-3 text-orange-400" />
                           <span>
-                            {sub.usage?.storageUsedMB || 0} /{" "}
-                            {sub.limits.maxStorageMB === -1 ? "∞" : `${sub.limits.maxStorageMB} MB`}
+                            {sub.usage?.storageUsedMB || 0}/
+                            {sub.limits.maxStorageMB === -1 ? "∞" : `${sub.limits.maxStorageMB}MB`}
                           </span>
                         </span>
 
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/40 border border-white/[0.07] text-xs font-mono text-zinc-200">
-                          <Building2 className="w-3.5 h-3.5 text-indigo-400" />
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-white/[0.07] text-[11px] font-mono text-zinc-300">
+                          <Building2 className="w-3 h-3 text-indigo-400" />
                           <span>
-                            {sub.usage?.branchCount || 1} /{" "}
-                            {sub.limits.maxBranches === -1 ? "∞" : sub.limits.maxBranches} Branches
+                            {sub.usage?.branchCount || 1}/
+                            {sub.limits.maxBranches === -1 ? "∞" : sub.limits.maxBranches}
                           </span>
                         </span>
 
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/40 border border-white/[0.07] text-xs font-mono text-zinc-200">
-                          <Users className="w-3.5 h-3.5 text-emerald-400" />
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-white/[0.07] text-[11px] font-mono text-zinc-300">
+                          <Users className="w-3 h-3 text-emerald-400" />
                           <span>
-                            {sub.usage?.userCount ?? shop.staffCount ?? 1} /{" "}
-                            {sub.limits.maxUsers === -1 ? "∞" : sub.limits.maxUsers} Users
+                            {sub.usage?.userCount ?? shop.staffCount ?? 1}/
+                            {sub.limits.maxUsers === -1 ? "∞" : sub.limits.maxUsers}
                           </span>
                         </span>
 
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/40 border border-white/[0.07] text-xs font-mono text-zinc-200">
-                          <Sliders className="w-3.5 h-3.5 text-amber-400" />
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-white/[0.07] text-[11px] font-mono text-zinc-300">
+                          <Sliders className="w-3 h-3 text-amber-400" />
                           <span>
-                            {enabledFeaturesCount}/{SUBSCRIPTION_FEATURE_CATALOG.length} Features
+                            {enabledFeaturesCount}/{SUBSCRIPTION_FEATURE_CATALOG.length}
                           </span>
                         </span>
                       </div>
 
-                      {/* Right: Clean Task Action Buttons */}
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
+                      {/* Right: Icon-Only Action Buttons with Hover Name Tooltips */}
+                      <div
+                        className="flex items-center gap-1.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <IconActionButton
+                          label="Record Payment"
                           onClick={() => setPaymentModalShop(shop)}
-                          className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs flex items-center gap-1.5 shadow-md shadow-emerald-500/15 cursor-pointer"
-                        >
-                          <DollarSign className="w-3.5 h-3.5" />
-                          <span>Record Payment</span>
-                        </button>
+                          className="bg-emerald-500 hover:bg-emerald-400 text-zinc-950 shadow-sm shadow-emerald-500/20"
+                          icon={<DollarSign className="w-3.5 h-3.5 stroke-[2.4]" />}
+                        />
 
-                        <button
-                          type="button"
+                        <IconActionButton
+                          label="Manage Plan & Features"
                           onClick={() => setManagingShopId(shop.shopId)}
-                          className="px-3.5 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.12] text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Sliders className="w-3.5 h-3.5 text-orange-400" />
-                          <span>Manage Plan & Features</span>
-                        </button>
+                          className="bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.12] text-orange-400"
+                          icon={<Sliders className="w-3.5 h-3.5" />}
+                        />
+
+                        <IconActionButton
+                          label="Service Agreement"
+                          onClick={() => setAgreementShopId(shop.shopId)}
+                          className="bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300"
+                          icon={<FileText className="w-3.5 h-3.5" />}
+                        />
 
                         {sub.status === "suspended" ? (
-                          <button
-                            type="button"
+                          <IconActionButton
+                            label="Reactivate Shop"
                             onClick={async () => {
                               await setShopSubscriptionStatus({
                                 shop,
                                 newStatus: "active",
-                                reason: "Your Skyfox POS subscription has been reactivated by Root Administration.",
+                                reason:
+                                  "Your Skyfox POS subscription has been reactivated by Root Administration.",
                               });
                               showToast(`Reactivated ${shop.shopName} (${shop.shopId}).`);
                             }}
-                            className="px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                            <span>Reactivate</span>
-                          </button>
+                            className="bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300"
+                            icon={<Play className="w-3.5 h-3.5" />}
+                          />
                         ) : (
-                          <button
-                            type="button"
+                          <IconActionButton
+                            label="Suspend Shop"
                             onClick={() => setSuspendingShop(shop)}
-                            className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-                            title="Suspend shop and deliver real-time iOS Message alert"
-                          >
-                            <PauseCircle className="w-3.5 h-3.5" />
-                            <span>Suspend</span>
-                          </button>
+                            className="bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300"
+                            icon={<PauseCircle className="w-3.5 h-3.5" />}
+                          />
                         )}
                       </div>
                     </div>
@@ -781,6 +623,63 @@ export default function RootSubscriptionsPage() {
       </div>
 
       {/* ========================================================================
+          MODAL 0A: FULL SHOP SUBSCRIPTION & ACCOUNT INFO MODAL (ON CARD CLICK)
+         ======================================================================== */}
+      {inspectingShopEntry && (
+        <ShopInfoDetailModal
+          shop={inspectingShopEntry.shop}
+          sub={inspectingShopEntry.sub}
+          plan={plans.find((p) => p.planId === inspectingShopEntry.sub.planId) || defaultPlan}
+          onClose={() => setInspectingShopId(null)}
+          onRecordPayment={() => setPaymentModalShop(inspectingShopEntry.shop)}
+          onManagePlan={() => setManagingShopId(inspectingShopEntry.shop.shopId)}
+          onOpenAgreement={() => setAgreementShopId(inspectingShopEntry.shop.shopId)}
+          onToggleFounding={async () => {
+            const targetPlan =
+              plans.find((p) => p.planId === inspectingShopEntry.sub.planId) || defaultPlan;
+            if (!targetPlan) return;
+            const nextFounding = !inspectingShopEntry.sub.isFoundingCustomer;
+            await updateShopSubscriptionConfiguration({
+              shop: inspectingShopEntry.shop,
+              plan: targetPlan,
+              isFoundingCustomer: nextFounding,
+            });
+            showToast(
+              `${nextFounding ? "Enabled" : "Disabled"} Founding Customer pricing for ${inspectingShopEntry.shop.shopId}.`,
+              "info"
+            );
+          }}
+          onSuspendOrReactivate={async () => {
+            if (inspectingShopEntry.sub.status === "suspended") {
+              await setShopSubscriptionStatus({
+                shop: inspectingShopEntry.shop,
+                newStatus: "active",
+                reason:
+                  "Your Skyfox POS subscription has been reactivated by Root Administration.",
+              });
+              showToast(
+                `Reactivated ${inspectingShopEntry.shop.shopName} (${inspectingShopEntry.shop.shopId}).`
+              );
+            } else {
+              setSuspendingShop(inspectingShopEntry.shop);
+            }
+          }}
+        />
+      )}
+
+      {/* ========================================================================
+          MODAL 0B: POS <-> SHOP SERVICE & SUBSCRIPTION AGREEMENT GENERATOR
+         ======================================================================== */}
+      {agreementShopEntry && (
+        <ShopAgreementModal
+          shop={agreementShopEntry.shop}
+          sub={agreementShopEntry.sub}
+          plan={plans.find((p) => p.planId === agreementShopEntry.sub.planId) || defaultPlan}
+          onClose={() => setAgreementShopId(null)}
+        />
+      )}
+
+      {/* ========================================================================
           MODAL 1: SPACIOUS SHOP PLAN, QUOTAS & LIVE FEATURE SWITCHBOARD DRAWER
          ======================================================================== */}
       {managingShopEntry && (
@@ -840,6 +739,41 @@ export default function RootSubscriptionsPage() {
         />
       )}
     </AppShell>
+  );
+}
+
+// ============================================================================
+// HELPER: ICON-ONLY ACTION BUTTON WITH CRISP HOVER TOOLTIP LABEL
+// ============================================================================
+
+function IconActionButton({
+  label,
+  icon,
+  onClick,
+  className,
+}: {
+  label: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+  className: string;
+}) {
+  return (
+    <div className="relative group/tip inline-flex">
+      <button
+        type="button"
+        aria-label={label}
+        onClick={onClick}
+        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all cursor-pointer ${className}`}
+      >
+        {icon}
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-md bg-zinc-950/95 border border-white/15 text-[10px] font-semibold text-white whitespace-nowrap shadow-xl opacity-0 translate-y-1 group-hover/tip:opacity-100 group-hover/tip:translate-y-0 transition-all duration-150 z-30"
+      >
+        {label}
+      </span>
+    </div>
   );
 }
 

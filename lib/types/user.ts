@@ -53,6 +53,7 @@ export type SettingsSubPermissionId =
   | "store_profile"
   | "hardware_printer"
   | "currency"
+  | "stock_settings"
   | "audio_scanner"
   | "security_lock"
   | "bill_transfer_logs"
