@@ -278,11 +278,11 @@ export const MAIN_MENU_MODULE_REGISTRY: RegisteredModulePermission[] = [
   },
   {
     id: "repair",
-    displayName: "Repair",
+    displayName: "Service Catalogue",
     parentModule: null,
-    description: "Smartphone repair intake, diagnostics, technician workflow, QC checks, and repair billing.",
-    href: "/shop/repair",
-    routePrefixes: ["/shop/repair"],
+    description: "Manage labour and repair services, default prices, durations, and per-service taxability.",
+    href: "/shop/services",
+    routePrefixes: ["/shop/services", "/shop/repair"],
     iconName: "Wrench",
     defaultAccessByRole: {
       admin: true,

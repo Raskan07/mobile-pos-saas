@@ -33,6 +33,8 @@ import { CustomerRecord } from "../types/customer";
 import { ExpenseRecord } from "../types/expense";
 import { RepairTicket, RepairEstimate, RepairPartUsage } from "../types/repair";
 import { CustomRepairPart } from "./repairService";
+import { ServiceCatalogueItem } from "../types/serviceCatalogue";
+import { resolveSaleItemUnitCost, splitSaleRevenueAndCogs } from "../repair/repairHelpers";
 import { InstallmentPlanRecord } from "../types/installment";
 import { fetchInstallmentPlans } from "./installmentService";
 import {
@@ -194,6 +196,7 @@ export interface RawAccountingDataSnapshot {
   expenses: ExpenseRecord[];
   repairs: RepairTicket[];
   repairParts: CustomRepairPart[];
+  services?: ServiceCatalogueItem[];
   installments: InstallmentPlanRecord[];
 }
 
@@ -211,7 +214,7 @@ export function getCachedRawAccountingData(shopId: string): RawAccountingDataSna
 export async function fetchRawAccountingData(shopId: string): Promise<RawAccountingDataSnapshot> {
   const normShop = (shopId || "").trim().toUpperCase();
 
-  // Execute all 8 Firestore collection queries in parallel instead of sequentially
+  // Execute all 9 Firestore collection queries in parallel instead of sequentially
   const [
     sales,
     purchases,
@@ -220,6 +223,7 @@ export async function fetchRawAccountingData(shopId: string): Promise<RawAccount
     expenses,
     repairs,
     repairParts,
+    services,
     installments,
   ] = await Promise.all([
     // 1. Sales
@@ -398,14 +402,27 @@ export async function fetchRawAccountingData(shopId: string): Promise<RawAccount
       }
     })(),
 
-    // 7. Repair Parts
+    // 7. Repair Parts (both legacy `repair_catalog_parts` and dedicated `repair_parts` stock)
     (async (): Promise<CustomRepairPart[]> => {
       try {
         const partMap = new Map<string, CustomRepairPart>();
         if (normShop && normShop !== "ALL") {
-          const snap = await getDocs(collection(db, "shops", normShop, "repair_catalog_parts")).catch(() => null);
-          snap?.docs.forEach((d) => {
+          const [legacySnap, stockSnap] = await Promise.all([
+            getDocs(collection(db, "shops", normShop, "repair_catalog_parts")).catch(() => null),
+            getDocs(collection(db, "shops", normShop, "repair_parts")).catch(() => null),
+          ]);
+          legacySnap?.docs.forEach((d) => {
             partMap.set(d.id, { id: d.id, ...(d.data() as Omit<CustomRepairPart, "id">) });
+          });
+          stockSnap?.docs.forEach((d) => {
+            const raw = d.data() as Record<string, unknown>;
+            partMap.set(d.id, {
+              ...(raw as unknown as CustomRepairPart),
+              id: d.id,
+              costPriceLKR: Number(raw.costPrice ?? raw.costPriceLKR ?? 0) || 0,
+              sellingPriceLKR: Number(raw.sellingPrice ?? raw.sellingPriceLKR ?? 0) || 0,
+              inStockQty: Number(raw.stockQuantity ?? raw.inStockQty ?? 0) || 0,
+            });
           });
         }
         return Array.from(partMap.values());
@@ -414,7 +431,25 @@ export async function fetchRawAccountingData(shopId: string): Promise<RawAccount
       }
     })(),
 
-    // 8. Installments
+    // 8. Service Catalogue (for optional repair parts cost lookup)
+    (async (): Promise<ServiceCatalogueItem[]> => {
+      try {
+        if (normShop && normShop !== "ALL") {
+          const snap = await getDocs(collection(db, "shops", normShop, "services")).catch(() => null);
+          return (
+            snap?.docs.map((d) => ({
+              ...(d.data() as ServiceCatalogueItem),
+              id: d.id,
+            })) || []
+          );
+        }
+        return [];
+      } catch {
+        return [];
+      }
+    })(),
+
+    // 9. Installments
     (async (): Promise<InstallmentPlanRecord[]> => {
       try {
         if (normShop && normShop !== "ALL") {
@@ -435,6 +470,7 @@ export async function fetchRawAccountingData(shopId: string): Promise<RawAccount
     expenses,
     repairs,
     repairParts,
+    services,
     installments,
   };
 
@@ -464,6 +500,7 @@ export function generateMasterAccountingReport(
     expenses?: ExpenseRecord[];
     repairs?: RepairTicket[];
     repairParts?: CustomRepairPart[];
+    services?: ServiceCatalogueItem[];
     installments?: InstallmentPlanRecord[];
   }
 ): MasterAccountingReportsData {
@@ -521,10 +558,35 @@ export function generateMasterAccountingReport(
 
   const repairPartCostMap = new Map<string, number>();
   (data.repairParts || []).forEach((rp) => {
-    const c = typeof rp.costPriceLKR === "number" ? rp.costPriceLKR : 0;
+    const rawRp = rp as CustomRepairPart & { costPrice?: number };
+    const c =
+      typeof rawRp.costPrice === "number" && rawRp.costPrice > 0
+        ? rawRp.costPrice
+        : typeof rp.costPriceLKR === "number"
+        ? rp.costPriceLKR
+        : 0;
     if (rp.id) repairPartCostMap.set(rp.id.toLowerCase(), c);
     if (rp.sku) repairPartCostMap.set(rp.sku.toLowerCase(), c);
     if (rp.name) repairPartCostMap.set(rp.name.toLowerCase(), c);
+  });
+
+  // Service Catalogue optional repair parts cost lookup map (resolving linked Repair Parts Stock first)
+  const serviceCostMap = new Map<string, number>();
+  (data.services || []).forEach((svc) => {
+    const partQty = Math.max(1, Math.floor(Number(svc.repairPartQty) || 1));
+    const linkedPartUnitCost =
+      svc.repairPartId && repairPartCostMap.has(svc.repairPartId.toLowerCase())
+        ? repairPartCostMap.get(svc.repairPartId.toLowerCase())!
+        : 0;
+    const c =
+      linkedPartUnitCost > 0
+        ? Math.round(linkedPartUnitCost * partQty * 100) / 100
+        : typeof svc.partsCost === "number" && svc.partsCost > 0
+        ? svc.partsCost
+        : 0;
+    if (c <= 0) return;
+    if (svc.id) serviceCostMap.set(svc.id, c);
+    if (svc.name) serviceCostMap.set(svc.name.toLowerCase(), c);
   });
 
   // ─────────────────────────────────────────────────────────
@@ -601,6 +663,38 @@ export function generateMasterAccountingReport(
             }
           }
         });
+      } else {
+        // Terminal repair jobs store serviceLines (labour + optional partsCost) and reservedPartsSummary
+        let computedPartsCost = 0;
+        if (Array.isArray(ticket.reservedPartsSummary) && ticket.reservedPartsSummary.length > 0) {
+          ticket.reservedPartsSummary.forEach((p) => {
+            if (p.status === "reserved" || p.status === "consumed") {
+              const qty = Math.max(1, Number(p.quantity) || 1);
+              partsRev += (Number(p.unitSellingPrice) || 0) * qty;
+              computedPartsCost += (Number(p.unitCost) || 0) * qty;
+            }
+          });
+        }
+        if (Array.isArray(ticket.serviceLines) && ticket.serviceLines.length > 0) {
+          ticket.serviceLines.forEach((sl) => {
+            const qty = Math.max(1, Number(sl.quantity) || 1);
+            if (!sl.isWarrantyZero && !ticket.isWarrantyRework) {
+              serviceRev += (Number(sl.unitPrice) || 0) * qty;
+            }
+            const svcUnitCost =
+              Number(sl.partsCost || 0) > 0
+                ? Number(sl.partsCost)
+                : sl.serviceId && serviceCostMap.has(sl.serviceId)
+                ? serviceCostMap.get(sl.serviceId)!
+                : sl.name && serviceCostMap.has(sl.name.toLowerCase())
+                ? serviceCostMap.get(sl.name.toLowerCase())!
+                : 0;
+            computedPartsCost += svcUnitCost * qty;
+          });
+        }
+        if (partsCost <= 0 && computedPartsCost > 0) {
+          partsCost = computedPartsCost;
+        }
       }
 
       if (ticket.serviceChargeAmount && ticket.serviceChargeAmount > 0 && serviceRev === 0) {
@@ -739,17 +833,7 @@ export function generateMasterAccountingReport(
   filteredSales.forEach((sale) => {
     if (sale.status === "voided") return;
 
-    const disc = Number(sale.discountAmount || 0);
     const tax = Number(sale.taxAmount || 0);
-    const grandTot = Number(sale.grandTotal || sale.total || 0);
-    const sub = Number(sale.subtotal || 0) > 0 ? Number(sale.subtotal) : Math.max(0, grandTot + disc - tax);
-
-    const isRepairSale =
-      repairLinkedSaleIds.has(sale.saleId) ||
-      Boolean(sale.notes && sale.notes.toLowerCase().includes("repair settlement for job ticket")) ||
-      (Array.isArray(sale.items) &&
-        sale.items.some((it) => String(it.productId || "").startsWith("prod_adhoc_rep_")));
-
     totalTaxCollected += tax;
 
     // Refund calculations
@@ -759,38 +843,27 @@ export function generateMasterAccountingReport(
       totalReturnsAndRefunds += Number((sale as unknown as { returnedAmount: number }).returnedAmount);
     }
 
-    let saleCogs = 0;
-    if (Array.isArray(sale.items)) {
-      sale.items.forEach((it) => {
-        let cost = Number(it.costPrice || 0);
-        if (cost <= 0) {
-          if (it.productId && productCostMap.has(it.productId)) {
-            cost = productCostMap.get(it.productId)!;
-          } else if (it.sku && productCostMap.has(it.sku.toLowerCase())) {
-            cost = productCostMap.get(it.sku.toLowerCase())!;
-          } else if (it.sku && repairPartCostMap.has(it.sku.toLowerCase())) {
-            cost = repairPartCostMap.get(it.sku.toLowerCase())!;
-          } else if (it.barcode && productCostMap.has(it.barcode)) {
-            cost = productCostMap.get(it.barcode)!;
-          }
-        }
-        const qty = Number(it.quantity || 1);
-        saleCogs += cost * qty;
-      });
-    }
+    const isLegacyFullRepairSale =
+      repairLinkedSaleIds.has(sale.saleId) ||
+      Boolean(sale.notes && sale.notes.toLowerCase().includes("repair settlement for job ticket")) ||
+      (Array.isArray(sale.items) &&
+        sale.items.some((it) => String(it.productId || "").startsWith("prod_adhoc_rep_")));
 
-    if (isRepairSale) {
-      invoicedRepairSales += sub;
-      invoicedRepairDiscounts += disc;
-      if (saleCogs <= 0 && ticketPartsCostBySaleId.has(sale.saleId)) {
-        saleCogs = ticketPartsCostBySaleId.get(sale.saleId)!;
-      }
-      invoicedRepairCogs += saleCogs;
-    } else {
-      grossProductSales += sub;
-      productDiscounts += disc;
-      productCogs += saleCogs;
-    }
+    const split = splitSaleRevenueAndCogs(sale, {
+      isLegacyFullRepairSale,
+      ticketFallbackPartsCost: ticketPartsCostBySaleId.get(sale.saleId),
+      productCostMap,
+      repairPartCostMap,
+      serviceCostMap,
+    });
+
+    grossProductSales += split.productGross;
+    productDiscounts += split.productDiscount;
+    productCogs += split.productCogs;
+
+    invoicedRepairSales += split.repairServiceGross;
+    invoicedRepairDiscounts += split.repairServiceDiscount;
+    invoicedRepairCogs += split.repairServiceCogs;
   });
 
   // Include non-cancelled Installment Plans created within the date filter in Product Revenue & COGS
@@ -1619,13 +1692,11 @@ export function generateMasterAccountingReport(
     let priorSaleCogs = 0;
     if (Array.isArray(sale.items)) {
       sale.items.forEach((it) => {
-        let cost = Number(it.costPrice || 0);
-        if (cost <= 0) {
-          if (it.productId && productCostMap.has(it.productId)) cost = productCostMap.get(it.productId)!;
-          else if (it.sku && productCostMap.has(it.sku.toLowerCase())) cost = productCostMap.get(it.sku.toLowerCase())!;
-          else if (it.sku && repairPartCostMap.has(it.sku.toLowerCase())) cost = repairPartCostMap.get(it.sku.toLowerCase())!;
-          else if (it.barcode && productCostMap.has(it.barcode)) cost = productCostMap.get(it.barcode)!;
-        }
+        const cost = resolveSaleItemUnitCost(it, {
+          productCostMap,
+          repairPartCostMap,
+          serviceCostMap,
+        });
         priorSaleCogs += cost * Number(it.quantity || 1);
       });
     }

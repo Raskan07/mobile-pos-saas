@@ -134,7 +134,12 @@ export default function ShopSettingsPage() {
 
   // Handle URL query parameter ?view=receipt on mount or changes
   useEffect(() => {
-    const viewParam = searchParams.get("view") as ActiveView | null;
+    const rawView = searchParams.get("view");
+    if (rawView === "services") {
+      router.replace("/shop/services");
+      return;
+    }
+    const viewParam = rawView as ActiveView | null;
     if (
       viewParam &&
       [
@@ -151,7 +156,7 @@ export default function ShopSettingsPage() {
     ) {
       setActiveView(viewParam);
     }
-  }, [searchParams]);
+  }, [searchParams, router]);
 
   // Sync receipt & tax/currency settings when shop profile finishes loading
   useEffect(() => {

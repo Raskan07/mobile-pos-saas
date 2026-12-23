@@ -63,6 +63,35 @@ export interface DeviceAccessories {
 
 // ── Main Repair Ticket Document ──────────────────────────────────────────────
 
+export interface RepairServiceLine {
+  id: string;
+  serviceId?: string;
+  name: string;
+  unitPrice: number;
+  /** Optional internal repair parts cost (LKR) for COGS & profit reporting */
+  partsCost?: number;
+  /** Optional Repair Parts Stock item linked from Service Catalogue */
+  linkedRepairPartId?: string;
+  linkedRepairPartName?: string;
+  linkedRepairPartSku?: string;
+  linkedRepairPartQty?: number;
+  quantity: number;
+  taxable: boolean;
+  estimatedDurationMinutes?: number;
+  isWarrantyZero?: boolean;
+}
+
+export interface RepairAttachment {
+  id: string;
+  ticketId: string;
+  shopId: string;
+  branchId: string;
+  url: string;
+  label?: string;
+  uploadedBy: AuditUser;
+  createdAt: number;
+}
+
 export interface RepairTicket {
   id: string; // Document ID (e.g. rep_...)
   ticketNumber: string; // Human-readable unique ID: REP-YYYYMMDD-XXXX
@@ -105,6 +134,31 @@ export interface RepairTicket {
   priority: RepairPriority;
   isWarrantyRework: boolean;
   originalTicketId?: string; // If this is a rework ticket
+  originalTicketNumber?: string;
+
+  // Extended Terminal Repair Workspace fields
+  diagnosisNotes?: string;
+  serviceLines?: RepairServiceLine[];
+  reservedPartsSummary?: {
+    id: string;
+    productId: string;
+    productName: string;
+    sku: string;
+    quantity: number;
+    unitCost: number;
+    unitSellingPrice: number;
+    status: "reserved" | "consumed";
+  }[];
+  estimateApproved?: boolean;
+  estimateApprovedAt?: number;
+  expectedPartsDate?: string; // Expected arrival date when status is awaiting_parts
+  unclaimedAfterDays?: number; // Default 30 days after ready_for_collection
+  readyAt?: number;
+  diagnosisFee?: number; // Optional diagnosis fee when customer declines estimate
+  warrantyPeriodDays?: number;
+  warrantyExpiryDate?: string;
+  isLocked?: boolean; // Locked once collected & billed (reopen requires manager/admin)
+  billedAt?: number;
 
   // Assignment
   assignedTechnicianId?: string;
@@ -227,7 +281,10 @@ export interface RepairPartUsage {
   id: string;
   ticketId: string;
   shopId: string;
+  branchId?: string;
   productId: string;
+  variantId?: string;
+  variantLabel?: string;
   productName: string;
   sku: string;
   quantity: number;

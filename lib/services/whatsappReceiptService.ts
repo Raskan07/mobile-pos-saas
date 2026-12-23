@@ -34,6 +34,8 @@ import { ReceiptSettings, DEFAULT_RECEIPT_SETTINGS } from "@/lib/types/receiptSe
 export type WhatsAppHandoffStatus = "not_initiated" | "handoff_initiated";
 
 export interface PublicDigitalReceiptItem {
+  lineType?: "product" | "service";
+  repairJobNumber?: string;
   name: string;
   variant?: string;
   sku?: string;
@@ -68,6 +70,8 @@ export interface PublicDigitalReceipt {
   taxRateDisplay: number;
   taxAmount: number;
   grandTotal: number;
+  advancePaidAmount?: number;
+  balanceCollected?: number;
   cashReceived?: number;
   change?: number;
   currency: string;
@@ -102,6 +106,8 @@ export interface InitiateWhatsAppHandoffInput {
   taxRateDisplay: number;
   taxAmount: number;
   grandTotal: number;
+  advancePaidAmount?: number;
+  balanceCollected?: number;
   cashReceived?: number;
   change?: number;
   currency: string;
@@ -250,6 +256,8 @@ export async function initiateWhatsAppEReceiptHandoff(
 
   // Sanitize line items to ensure ONLY customer-intended fields are stored
   const safeItems: PublicDigitalReceiptItem[] = (input.items || []).map((item) => ({
+    ...(item.lineType ? { lineType: item.lineType } : {}),
+    ...(item.repairJobNumber ? { repairJobNumber: String(item.repairJobNumber) } : {}),
     name: String(item.name || "Item"),
     ...(item.variant ? { variant: String(item.variant) } : {}),
     ...(item.sku ? { sku: String(item.sku) } : {}),
@@ -297,6 +305,15 @@ export async function initiateWhatsAppEReceiptHandoff(
     taxRateDisplay: Number(input.taxRateDisplay) || 0,
     taxAmount: Number(input.taxAmount) || 0,
     grandTotal: Number(input.grandTotal) || 0,
+    ...(typeof input.advancePaidAmount === "number" && input.advancePaidAmount > 0
+      ? {
+          advancePaidAmount: Number(input.advancePaidAmount),
+          balanceCollected:
+            typeof input.balanceCollected === "number"
+              ? Number(input.balanceCollected)
+              : Math.max(0, Number(input.grandTotal) - Number(input.advancePaidAmount)),
+        }
+      : {}),
     ...(typeof input.cashReceived === "number" ? { cashReceived: input.cashReceived } : {}),
     ...(typeof input.change === "number" ? { change: input.change } : {}),
     currency: input.currency || safeReceiptSettings.currency || "LKR",

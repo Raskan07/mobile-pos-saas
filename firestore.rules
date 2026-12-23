@@ -270,7 +270,48 @@ service cloud.firestore {
         allow update, delete: if false;
       }
 
-      // 14. All other shop subcollections (products, installments, etc.)
+      // 14. Service Catalogue (`shops/{shopId}/services/{serviceId}`)
+      //     - Strictly isolated by `shopId`. Readable by shop members; managed by admins/authorized staff.
+      match /services/{serviceId} {
+        allow read: if (!isSignedIn() || belongsToShop(shopId));
+        allow create, update: if request.resource.data.shopId == shopId && (
+          !isSignedIn() ||
+          isShopAdminFor(shopId) ||
+          hasModulePermission(shopId, 'repair')
+        );
+        allow delete: if (!isSignedIn() || isShopAdminFor(shopId) || hasModulePermission(shopId, 'repair'));
+      }
+
+      // 14B. Repair Parts Stock (`shops/{shopId}/repair_parts/{partId}`)
+      //      - Strictly isolated by `shopId`. Stores spare parts with cost price, selling price, and live stock/reserved quantities.
+      match /repair_parts/{partId} {
+        allow read: if (!isSignedIn() || belongsToShop(shopId));
+        allow create, update: if request.resource.data.shopId == shopId && (
+          !isSignedIn() ||
+          belongsToShop(shopId)
+        );
+        allow delete: if (!isSignedIn() || isShopAdminFor(shopId) || hasModulePermission(shopId, 'repair'));
+      }
+
+      // 15. Branch Counters (e.g. Sequential Repair Job Number `RP-0001`)
+      match /branches/{branchId}/counters/{counterId} {
+        allow read: if (!isSignedIn() || canAccessBranch(shopId, branchId));
+        allow create, update: if (!isSignedIn() || canAccessBranch(shopId, branchId));
+        allow delete: if false;
+      }
+
+      // 16. Repair Job Subcollections (attachments, parts usage, payments, status history)
+      match /repairs/{repairId}/repair_attachments/{attachmentId} {
+        allow read: if (!isSignedIn() || belongsToShop(shopId));
+        allow create: if request.resource.data.shopId == shopId;
+        allow update, delete: if (!isSignedIn() || isShopAdminFor(shopId));
+      }
+
+      match /repairs/{repairId}/{repairSub}/{docId} {
+        allow read, write: if (!isSignedIn() || belongsToShop(shopId));
+      }
+
+      // 17. All other shop subcollections (products, installments, etc.)
       match /{subcollection}/{docId} {
         allow read, write: if true;
       }

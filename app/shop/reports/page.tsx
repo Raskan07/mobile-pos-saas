@@ -70,8 +70,9 @@ function ReportsPageContent() {
     expenses: any[];
     repairs: any[];
     repairParts: any[];
+    services?: any[];
     installments?: any[];
-  }>({ sales: [], purchases: [], products: [], customers: [], expenses: [], repairs: [], repairParts: [], installments: [] });
+  }>({ sales: [], purchases: [], products: [], customers: [], expenses: [], repairs: [], repairParts: [], services: [], installments: [] });
 
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);

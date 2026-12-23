@@ -13,7 +13,7 @@
  * 4. Resilient to empty datasets (zeroes, no NaNs).
  */
 
-import { SaleRecord } from "../types/sale";
+import type { SaleRecord } from "../types/sale";
 
 export interface SalesKPIs {
   grossSales: number;           // Total grand total of valid non-voided transactions
@@ -30,6 +30,10 @@ export interface SalesKPIs {
   voidedTransactionsCount: number;
   voidedTransactionsAmount: number;
   refundRate: number;           // (totalRefunds / grossSales) * 100
+  totalCogs: number;            // Total product + service repair parts COGS
+  servicePartsCost: number;     // Portion of COGS coming from service lines with optional partsCost
+  grossProfit: number;          // Net Revenue - Total COGS
+  grossMarginPct: number;       // (grossProfit / netRevenue) * 100
 }
 
 export type NormalizedPaymentMethod = "cash" | "card" | "bank_deposit" | "mobile_qr" | "split" | "other";
@@ -80,6 +84,8 @@ export interface ProductAnalyticsItem {
   ordersCount: number;
   avgUnitPrice: number;
   returnRate: number; // % of gross units
+  totalCost: number;
+  grossProfit: number;
 }
 
 export interface CategoryAnalyticsItem {
@@ -275,6 +281,8 @@ export function computeSalesAnalytics(
   let totalUnitsReturned = 0;
   let totalDiscounts = 0;
   let totalTax = 0;
+  let totalCogs = 0;
+  let servicePartsCost = 0;
   let voidedTransactionsCount = 0;
   let voidedTransactionsAmount = 0;
 
@@ -427,8 +435,20 @@ export function computeSalesAnalytics(
       for (const item of sale.items) {
         const qty = Math.max(0, Number(item.quantity) || 1);
         const lineTotal = Number(item.subtotal) || (Number(item.unitPrice) * qty);
+        const unitCost = Math.max(0, Number(item.costPrice) || 0);
+        const lineCost = unitCost * qty;
         grossItemsSold += qty;
         saleItemUnits += qty;
+        totalCogs += lineCost;
+        const isServiceItem =
+          item.lineType === "service" ||
+          item.sku === "SVC" ||
+          item.sku === "SVC-REP" ||
+          item.sku === "SVC-DIAG" ||
+          String(item.productId || "").startsWith("svc_");
+        if (isServiceItem) {
+          servicePartsCost += lineCost;
+        }
 
         const pKey = item.productId || item.sku || item.name;
         if (!productMap.has(pKey)) {
@@ -448,12 +468,15 @@ export function computeSalesAnalytics(
             ordersCount: 0,
             avgUnitPrice: Number(item.unitPrice) || 0,
             returnRate: 0,
+            totalCost: 0,
+            grossProfit: 0,
           });
         }
 
         const prod = productMap.get(pKey)!;
         prod.grossUnitsSold += qty;
         prod.grossRevenue += lineTotal;
+        prod.totalCost += lineCost;
         prod.ordersCount += 1;
         if (!prod.avgUnitPrice && item.unitPrice) {
           prod.avgUnitPrice = Number(item.unitPrice);
@@ -608,6 +631,8 @@ export function computeSalesAnalytics(
   const averageOrderValue = totalTransactions > 0 ? netRevenue / totalTransactions : 0;
   const grossAverageOrderValue = totalTransactions > 0 ? grossSales / totalTransactions : 0;
   const refundRate = grossSales > 0 ? (totalRefunds / grossSales) * 100 : 0;
+  const grossProfit = netRevenue - totalCogs;
+  const grossMarginPct = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0;
 
   const kpis: SalesKPIs = {
     grossSales,
@@ -624,6 +649,10 @@ export function computeSalesAnalytics(
     voidedTransactionsCount,
     voidedTransactionsAmount,
     refundRate,
+    totalCogs,
+    servicePartsCost,
+    grossProfit,
+    grossMarginPct,
   };
 
   // ── Final Payment Analytics Computation ──
@@ -704,11 +733,15 @@ export function computeSalesAnalytics(
     const netUnits = Math.max(0, p.grossUnitsSold - p.unitsReturned);
     const netRev = Math.max(0, p.grossRevenue - p.refundAmount);
     const returnRate = p.grossUnitsSold > 0 ? (p.unitsReturned / p.grossUnitsSold) * 100 : 0;
+    const netCost =
+      p.grossUnitsSold > 0 ? p.totalCost * (netUnits / p.grossUnitsSold) : p.totalCost;
     return {
       ...p,
       netUnitsSold: netUnits,
       netRevenue: netRev,
       returnRate,
+      totalCost: netCost,
+      grossProfit: netRev - netCost,
     };
   });
 
@@ -865,6 +898,10 @@ function createEmptyAnalyticsResult(): SalesAnalyticsResult {
       voidedTransactionsCount: 0,
       voidedTransactionsAmount: 0,
       refundRate: 0,
+      totalCogs: 0,
+      servicePartsCost: 0,
+      grossProfit: 0,
+      grossMarginPct: 0,
     },
     payments: {
       breakdown: {

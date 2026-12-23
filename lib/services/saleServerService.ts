@@ -1,19 +1,21 @@
 /**
  * lib/services/saleServerService.ts
  *
- * Authoritative, transactional sale completion with server-side stock validation.
+ * Authoritative, transactional sale completion with server-side stock validation,
+ * unified Product + Service line support, reserved repair part conversion, and
+ * single-billing repair job closure.
  *
- * Guarantees:
- * 1. Never trusts client stock numbers or client-supplied `allowNegativeStock` flags.
- * 2. Reads the shop/branch `allowNegativeStock` setting directly from Firestore.
- * 3. Inside a single Firestore `runTransaction`:
- *      - Re-reads every sold product/variant's live stock quantity.
- *      - Aggregates duplicate lines for the same `(productId, variantId)`.
- *      - If `allowNegativeStock` is false and ANY item is short, aborts the transaction
- *        before writing anything (zero stock deducted, no sale recorded) and throws
- *        `StockShortageError` naming the item(s) and available quantity.
- *      - Otherwise atomically deducts product & variant stock, records the sale, and
- *        writes immutable `stock_transactions` audit entries.
+ * Guarantees inside a single Firestore `runTransaction`:
+ * 1. Service lines (`lineType === "service"`) NEVER touch stock.
+ * 2. Product lines linked to a reserved repair part (`repairPartUsageId` + `repairJobId`)
+ *    convert `reservedQuantity` into final `stockQuantity` deduction and mark `parts_usage`
+ *    as `"consumed"`.
+ * 3. Ordinary product lines validate `available = stockQuantity - reservedQuantity` against
+ *    requested quantity (honoring shop/branch `allowNegativeStock`), aborting with zero
+ *    deductions if any item is short.
+ * 4. Linked repair jobs are verified not already billed (`!finalSaleId`), marked `"collected"`
+ *    and `isLocked: true`, stamped with `finalSaleId` & `finalInvoiceNumber`, and logged in
+ *    `status_history`.
  */
 
 import { doc, runTransaction } from "firebase/firestore";
@@ -21,6 +23,7 @@ import { db } from "../firebase";
 import { normalizeShopId } from "./shopAuthService";
 import { fetchEffectiveStockSettings } from "./stockSettingsService";
 import {
+  getSellableStock,
   getStockLineKey,
   isServiceOrAdhocProductId,
   validateRequestedStockLines,
@@ -29,9 +32,11 @@ import {
 } from "../stock/oversellPolicy";
 import type { CreateSaleInput, SaleItemSnapshot, SaleRecord } from "../types/sale";
 import type { ProductItem, ProductVariant } from "../types/catalog";
+import type { RepairPartUsage, RepairTicket } from "../types/repair";
 
 const SALES_COLLECTION = "sales";
 const SHOPS_COLLECTION = "shops";
+const REPAIRS_COLLECTION = "repairs";
 
 export class StockShortageError extends Error {
   status = 409;
@@ -57,6 +62,7 @@ function generateInvoiceNumber(): string {
 export interface UpdatedStockResult {
   productId: string;
   stockQuantity: number;
+  reservedQuantity?: number;
   variants?: ProductVariant[];
 }
 
@@ -96,7 +102,7 @@ export async function completeSaleWithServerStockValidation(
   const saleId = `sale_${now}_${Math.random().toString(36).substring(2, 7)}`;
   const invoiceNumber = generateInvoiceNumber();
 
-  // 2. Sanitize line items
+  // 2. Sanitize line items (preserving explicit product vs service lineType & repair links)
   const sanitizedItems: SaleItemSnapshot[] = input.items.map((item) => {
     const unitPrice = Number(item.unitPrice) || 0;
     const quantity = Number(item.quantity);
@@ -105,13 +111,20 @@ export async function completeSaleWithServerStockValidation(
     }
     const discount = Math.max(0, Number(item.discount) || 0);
     const subtotal = Math.max(0, unitPrice * quantity - discount);
+    const lineType = item.lineType === "service" ? "service" : "product";
 
     return {
-      productId: item.productId || `prod_adhoc_${now}`,
-      name: (item.name || "Unnamed Product").trim(),
+      lineType,
+      ...(item.serviceId ? { serviceId: item.serviceId.trim() } : {}),
+      productId:
+        item.productId ||
+        (lineType === "service" ? `svc_custom_${now}` : `prod_adhoc_${now}`),
+      name: (item.name || "Unnamed Item").trim(),
       variant: item.variant?.trim() || "",
       variantId: item.variantId?.trim() || "",
-      sku: (item.sku || item.barcode || "SKU-GEN").trim().toUpperCase(),
+      sku: (item.sku || item.barcode || (lineType === "service" ? "SVC" : "SKU-GEN"))
+        .trim()
+        .toUpperCase(),
       barcode: item.barcode?.trim() || "",
       unitPrice,
       ...(typeof item.originalUnitPrice === "number"
@@ -122,7 +135,24 @@ export async function completeSaleWithServerStockValidation(
       quantity,
       discount,
       subtotal,
-      unit: item.unit?.trim() || "pcs",
+      taxable: item.taxable !== false,
+      ...(item.repairJobId ? { repairJobId: item.repairJobId.trim() } : {}),
+      ...(item.repairJobNumber ? { repairJobNumber: item.repairJobNumber.trim() } : {}),
+      ...(item.repairPartUsageId ? { repairPartUsageId: item.repairPartUsageId.trim() } : {}),
+      ...(item.linkedRepairPartId
+        ? {
+            linkedRepairPartId: item.linkedRepairPartId.trim(),
+            ...(item.linkedRepairPartName
+              ? { linkedRepairPartName: item.linkedRepairPartName.trim() }
+              : {}),
+            ...(item.linkedRepairPartSku
+              ? { linkedRepairPartSku: item.linkedRepairPartSku.trim() }
+              : {}),
+            linkedRepairPartQty: Math.max(1, Math.floor(Number(item.linkedRepairPartQty) || 1)),
+          }
+        : {}),
+      ...(item.isWarrantyZero ? { isWarrantyZero: true } : {}),
+      unit: item.unit?.trim() || (lineType === "service" ? "service" : "pcs"),
       brand: item.brand?.trim() || "",
       categoryName: item.categoryName?.trim() || "",
       imageUrl: item.imageUrl?.trim() || "",
@@ -135,15 +165,32 @@ export async function completeSaleWithServerStockValidation(
     typeof input.grandTotal === "number" && Number.isFinite(input.grandTotal)
       ? input.grandTotal
       : calculatedSubtotal;
+
+  const advancePaidAmount = Math.max(
+    0,
+    Math.min(grandTotal, Number(input.advancePaidAmount) || 0)
+  );
+  const balanceCollected = Math.max(0, Math.round((grandTotal - advancePaidAmount) * 100) / 100);
+
   const paymentMethod = input.paymentMethod || "cash";
   const cashReceived =
     paymentMethod === "cash"
-      ? Number(input.cashReceived ?? grandTotal)
+      ? Number(input.cashReceived ?? balanceCollected)
       : undefined;
   const change =
     paymentMethod === "cash" && cashReceived !== undefined
-      ? Math.max(0, cashReceived - grandTotal)
+      ? Math.max(0, Math.round((cashReceived - balanceCollected) * 100) / 100)
       : undefined;
+
+  // Collect all unique linked repair job IDs across lines & explicit summary
+  const linkedJobIdSet = new Set<string>();
+  for (const it of sanitizedItems) {
+    if (it.repairJobId) linkedJobIdSet.add(it.repairJobId);
+  }
+  for (const lrj of input.linkedRepairJobs || []) {
+    if (lrj.jobId) linkedJobIdSet.add(lrj.jobId);
+  }
+  const uniqueLinkedJobIds = Array.from(linkedJobIdSet);
 
   const saleData: SaleRecord = {
     saleId,
@@ -173,6 +220,10 @@ export async function completeSaleWithServerStockValidation(
     taxAmount: Number(input.taxAmount) || 0,
     grandTotal,
     total: grandTotal,
+    ...(advancePaidAmount > 0 ? { advancePaidAmount, balanceCollected } : {}),
+    ...(input.linkedRepairJobs && input.linkedRepairJobs.length > 0
+      ? { linkedRepairJobs: input.linkedRepairJobs }
+      : {}),
     paymentMethod,
     ...(input.splitPayments && input.splitPayments.length > 0
       ? { splitPayments: input.splitPayments }
@@ -197,26 +248,52 @@ export async function completeSaleWithServerStockValidation(
       : {}),
   };
 
-  // Unique catalog product IDs that require live stock checks & deduction
-  const uniqueProductIds = Array.from(
-    new Set(
-      sanitizedItems
-        .map((it) => it.productId)
-        .filter((pid) => !isServiceOrAdhocProductId(pid))
-    )
+  // Product lines (non-service, non-adhoc) touch inventory
+  const stockProductItems = sanitizedItems.filter(
+    (it) => it.lineType !== "service" && !isServiceOrAdhocProductId(it.productId)
+  );
+  // Service lines explicitly linked to a Repair Parts Stock item also deduct from `repair_parts`
+  // (skip if the same repair job already has an explicit product/part line for that partId to prevent double deduction)
+  const reservedPartIdsByJob = new Set(
+    stockProductItems
+      .filter((it) => it.repairJobId)
+      .map((it) => `${it.repairJobId}::${it.productId}`)
+  );
+  const serviceLinkedPartItems = sanitizedItems.filter(
+    (it) =>
+      it.lineType === "service" &&
+      Boolean(it.linkedRepairPartId) &&
+      !(it.repairJobId && reservedPartIdsByJob.has(`${it.repairJobId}::${it.linkedRepairPartId}`))
   );
 
-  // 3. Atomic Firestore Transaction:
-  //    ALL reads happen before ALL writes. If any item lacks stock (when allowNegativeStock is false),
-  //    we throw StockShortageError and NOTHING is written or deducted.
+  const uniqueProductIds = Array.from(
+    new Set([
+      ...stockProductItems.map((it) => it.productId),
+      ...serviceLinkedPartItems.map((it) => it.linkedRepairPartId!),
+    ])
+  );
+
+  // Reserved repair part refs to read inside the transaction
+  const reservedPartEntries = stockProductItems
+    .filter((it) => Boolean(it.repairJobId && it.repairPartUsageId))
+    .map((it) => ({
+      repairJobId: it.repairJobId!,
+      partUsageId: it.repairPartUsageId!,
+      key: `${it.repairJobId}::${it.repairPartUsageId}`,
+    }));
+
   const updatedStocks: UpdatedStockResult[] = [];
 
+  // 3. Atomic Firestore Transaction:
+  //    Reads ALL products, repair jobs, and reserved parts BEFORE writing anything.
   await runTransaction(db, async (tx) => {
     type LoadedProductState = {
       productId: string;
+      repairPartRef: ReturnType<typeof doc>;
       shopProdRef: ReturnType<typeof doc>;
       branchProdRef: ReturnType<typeof doc>;
       rootProdRef: ReturnType<typeof doc>;
+      repairPartExists: boolean;
       shopExists: boolean;
       branchExists: boolean;
       rootExists: boolean;
@@ -225,9 +302,18 @@ export async function completeSaleWithServerStockValidation(
     };
 
     const loadedProducts = new Map<string, LoadedProductState>();
+    const loadedRepairJobs = new Map<
+      string,
+      { ref: ReturnType<typeof doc>; data: RepairTicket }
+    >();
+    const loadedReservedParts = new Map<
+      string,
+      { ref: ReturnType<typeof doc>; data: RepairPartUsage | null }
+    >();
 
-    // Phase A: Read all product documents inside transaction
+    // Phase A1: Read all product & repair_parts documents
     for (const productId of uniqueProductIds) {
+      const repairPartRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", productId);
       const shopProdRef = doc(db, SHOPS_COLLECTION, normShopId, "products", productId);
       const branchProdRef = doc(
         db,
@@ -240,15 +326,28 @@ export async function completeSaleWithServerStockValidation(
       );
       const rootProdRef = doc(db, "products", productId);
 
-      const [shopSnap, branchSnap, rootSnap] = await Promise.all([
+      const [repairPartSnap, shopSnap, branchSnap, rootSnap] = await Promise.all([
+        tx.get(repairPartRef),
         tx.get(shopProdRef),
         tx.get(branchProdRef),
         tx.get(rootProdRef),
       ]);
 
-      // Prefer branch-specific doc when present and belonging to this shop, then shop doc, then root doc
       let rawData: ProductItem | null = null;
-      if (branchSnap.exists()) {
+      if (repairPartSnap.exists()) {
+        const rp = repairPartSnap.data() as Record<string, unknown>;
+        rawData = {
+          id: repairPartSnap.id,
+          shopId: normShopId,
+          branchId: String(rp.branchId || branchId),
+          name: String(rp.name || "Repair Part"),
+          sku: String(rp.sku || ""),
+          costPrice: Number(rp.costPrice ?? rp.costPriceLKR ?? 0) || 0,
+          sellingPrice: Number(rp.sellingPrice ?? rp.sellingPriceLKR ?? 0) || 0,
+          stockQuantity: Number(rp.stockQuantity ?? rp.inStockQty ?? 0) || 0,
+          reservedQuantity: Math.max(0, Number(rp.reservedQuantity ?? 0) || 0),
+        } as ProductItem;
+      } else if (branchSnap.exists()) {
         rawData = {
           id: branchSnap.id,
           ...(branchSnap.data() as Omit<ProductItem, "id">),
@@ -266,9 +365,9 @@ export async function completeSaleWithServerStockValidation(
       }
 
       const prodBranchId = rawData?.branchId || branchId;
-
       loadedProducts.set(productId, {
         productId,
+        repairPartRef,
         shopProdRef,
         branchProdRef:
           prodBranchId === branchId
@@ -283,6 +382,7 @@ export async function completeSaleWithServerStockValidation(
                 productId
               ),
         rootProdRef,
+        repairPartExists: repairPartSnap.exists(),
         shopExists: shopSnap.exists(),
         branchExists: prodBranchId === branchId ? branchSnap.exists() : false,
         rootExists:
@@ -293,90 +393,231 @@ export async function completeSaleWithServerStockValidation(
       });
     }
 
-    // Build live stock map keyed by (productId, variantId)
-    const liveStockByKey = new Map<string, LiveStockEntry>();
-    for (const item of sanitizedItems) {
-      if (isServiceOrAdhocProductId(item.productId)) continue;
-      const key = getStockLineKey(item.productId, item.variantId);
-      if (liveStockByKey.has(key)) continue;
-
-      const loaded = loadedProducts.get(item.productId);
-      const prodData = loaded?.data;
-      if (!prodData) {
-        liveStockByKey.set(key, {
-          productId: item.productId,
-          name: item.name,
-          variantId: item.variantId || undefined,
-          variantName: item.variant || undefined,
-          exists: false,
-          availableStock: 0,
-        });
-        continue;
+    // Phase A2: Read all linked repair jobs (enforce single billing!)
+    for (const jobId of uniqueLinkedJobIds) {
+      const jobRef = doc(db, SHOPS_COLLECTION, normShopId, REPAIRS_COLLECTION, jobId);
+      const jobSnap = await tx.get(jobRef);
+      if (!jobSnap.exists()) {
+        throw new Error(`Linked repair job (${jobId}) was not found.`);
       }
+      const jobData = { id: jobSnap.id, ...(jobSnap.data() as Omit<RepairTicket, "id">) } as RepairTicket;
+      if (normalizeShopId(jobData.shopId) !== normShopId) {
+        throw new Error("Security violation: repair job does not belong to this shop.");
+      }
+      if (jobData.finalSaleId) {
+        throw new Error(
+          `Repair job ${jobData.ticketNumber} has already been billed on invoice ${
+            jobData.finalInvoiceNumber || jobData.finalSaleId
+          }. Each repair job can only be billed once.`
+        );
+      }
+      loadedRepairJobs.set(jobId, { ref: jobRef, data: jobData });
+    }
 
-      if (item.variantId && Array.isArray(prodData.variants) && prodData.variants.length > 0) {
-        const matchedVariant = prodData.variants.find((v) => v.id === item.variantId);
-        const variantLabel = matchedVariant
-          ? [matchedVariant.size, matchedVariant.color].filter(Boolean).join(" / ") ||
-            matchedVariant.sku
-          : item.variant;
-        liveStockByKey.set(key, {
-          productId: item.productId,
-          name: prodData.name || item.name,
-          variantId: item.variantId,
-          variantName: variantLabel || undefined,
-          exists: Boolean(matchedVariant),
-          availableStock: matchedVariant ? Number(matchedVariant.stockQuantity ?? 0) : 0,
-        });
-      } else {
-        liveStockByKey.set(key, {
-          productId: item.productId,
-          name: prodData.name || item.name,
-          exists: true,
-          availableStock: Number(prodData.stockQuantity ?? 0),
-        });
+    // Phase A3: Read all reserved repair part entries
+    for (const rp of reservedPartEntries) {
+      if (loadedReservedParts.has(rp.key)) continue;
+      const partRef = doc(
+        db,
+        SHOPS_COLLECTION,
+        normShopId,
+        REPAIRS_COLLECTION,
+        rp.repairJobId,
+        "parts_usage",
+        rp.partUsageId
+      );
+      const partSnap = await tx.get(partRef);
+      loadedReservedParts.set(rp.key, {
+        ref: partRef,
+        data: partSnap.exists() ? (partSnap.data() as RepairPartUsage) : null,
+      });
+    }
+
+    // Authoritatively hydrate costPrice on service lines linked to Repair Parts Stock
+    for (const svcItem of serviceLinkedPartItems) {
+      const partId = svcItem.linkedRepairPartId!;
+      const loadedPart = loadedProducts.get(partId);
+      const partQtyPerSvc = Math.max(1, Math.floor(Number(svcItem.linkedRepairPartQty) || 1));
+      if (loadedPart?.data) {
+        if (!svcItem.linkedRepairPartName && loadedPart.data.name) {
+          svcItem.linkedRepairPartName = loadedPart.data.name;
+        }
+        if (!svcItem.linkedRepairPartSku && loadedPart.data.sku) {
+          svcItem.linkedRepairPartSku = loadedPart.data.sku;
+        }
+        if ((Number(svcItem.costPrice) || 0) <= 0 && (Number(loadedPart.data.costPrice) || 0) > 0) {
+          svcItem.costPrice =
+            Math.round(Number(loadedPart.data.costPrice) * partQtyPerSvc * 100) / 100;
+        }
       }
     }
 
-    // Phase B: Validate stock before ANY write occurs
-    const validation = validateRequestedStockLines(
-      sanitizedItems.map((it) => ({
+    // Phase B: Validate UNRESERVED (ordinary) product lines AND service-linked repair parts
+    // against sellable stock (`stockQuantity - reservedQuantity`)
+    const ordinaryProductItems = stockProductItems.filter((it) => {
+      if (it.repairJobId && it.repairPartUsageId) {
+        const loaded = loadedReservedParts.get(`${it.repairJobId}::${it.repairPartUsageId}`);
+        if (loaded?.data && loaded.data.status === "reserved") {
+          return false; // Already reserved for this job; validated at reservation time
+        }
+      }
+      return true;
+    });
+
+    const requestedValidationLines = [
+      ...ordinaryProductItems.map((it) => ({
         productId: it.productId,
         name: it.name,
         variantId: it.variantId || undefined,
         variantName: it.variant || undefined,
         quantity: it.quantity,
       })),
-      liveStockByKey,
-      allowNegativeStock
-    );
+      ...serviceLinkedPartItems.map((it) => ({
+        productId: it.linkedRepairPartId!,
+        name: `${it.linkedRepairPartName || "Repair Part"} (for ${it.name})`,
+        variantId: undefined,
+        variantName: undefined,
+        quantity: it.quantity * Math.max(1, Math.floor(Number(it.linkedRepairPartQty) || 1)),
+      })),
+    ];
 
-    if (!validation.valid) {
-      throw new StockShortageError(
-        validation.errorMessage || "Insufficient stock to complete this sale.",
-        validation.shortages
+    if (requestedValidationLines.length > 0) {
+      const liveStockByKey = new Map<string, LiveStockEntry>();
+      for (const reqLine of requestedValidationLines) {
+        const key = getStockLineKey(reqLine.productId, reqLine.variantId);
+        if (liveStockByKey.has(key)) continue;
+
+        const loaded = loadedProducts.get(reqLine.productId);
+        const prodData = loaded?.data;
+        if (!prodData) {
+          liveStockByKey.set(key, {
+            productId: reqLine.productId,
+            name: reqLine.name,
+            variantId: reqLine.variantId || undefined,
+            variantName: reqLine.variantName || undefined,
+            exists: false,
+            availableStock: 0,
+          });
+          continue;
+        }
+
+        if (reqLine.variantId && Array.isArray(prodData.variants) && prodData.variants.length > 0) {
+          const matchedVariant = prodData.variants.find((v) => v.id === reqLine.variantId);
+          const variantLabel = matchedVariant
+            ? [matchedVariant.size, matchedVariant.color].filter(Boolean).join(" / ") ||
+              matchedVariant.sku
+            : reqLine.variantName;
+          const sellable = matchedVariant
+            ? getSellableStock(matchedVariant.stockQuantity, matchedVariant.reservedQuantity)
+            : 0;
+          liveStockByKey.set(key, {
+            productId: reqLine.productId,
+            name: prodData.name || reqLine.name,
+            variantId: reqLine.variantId,
+            variantName: variantLabel || undefined,
+            exists: Boolean(matchedVariant),
+            availableStock: sellable,
+          });
+        } else {
+          const sellable = getSellableStock(prodData.stockQuantity, prodData.reservedQuantity);
+          liveStockByKey.set(key, {
+            productId: reqLine.productId,
+            name: prodData.name || reqLine.name,
+            exists: true,
+            availableStock: sellable,
+          });
+        }
+      }
+
+      const validation = validateRequestedStockLines(
+        requestedValidationLines,
+        liveStockByKey,
+        allowNegativeStock
       );
+
+      if (!validation.valid) {
+        throw new StockShortageError(
+          validation.errorMessage || "Insufficient stock to complete this sale.",
+          validation.shortages
+        );
+      }
     }
 
-    // Phase C: Atomic Writes — Sale Record + Product/Variant Stock Deductions + Stock Audit Logs
+    // Phase C1: Write unified Sale Record
     const rootSaleRef = doc(db, SALES_COLLECTION, saleId);
     const nestedSaleRef = doc(db, SHOPS_COLLECTION, normShopId, SALES_COLLECTION, saleId);
-
     tx.set(rootSaleRef, saleData);
     tx.set(nestedSaleRef, saleData);
 
-    // Group deductions per productId so multi-variant lines on the same product update atomically
-    const itemsByProduct = new Map<string, SaleItemSnapshot[]>();
-    for (const item of sanitizedItems) {
-      if (isServiceOrAdhocProductId(item.productId)) continue;
-      const list = itemsByProduct.get(item.productId) || [];
-      list.push(item);
-      itemsByProduct.set(item.productId, list);
+    // Phase C2: Deduct product stock + service-linked repair parts stock (and release reservedQuantity for repair parts) + audit logs
+    type StockDeductionEntry = {
+      productId: string;
+      name: string;
+      sku: string;
+      barcode: string;
+      variantId: string;
+      variant: string;
+      quantity: number;
+      unitCost: number;
+      unitSellingPrice: number;
+      repairJobId?: string;
+      repairJobNumber?: string;
+      repairPartUsageId?: string;
+      reason: string;
+    };
+
+    const deductionsByProduct = new Map<string, StockDeductionEntry[]>();
+    for (const item of stockProductItems) {
+      const list = deductionsByProduct.get(item.productId) || [];
+      list.push({
+        productId: item.productId,
+        name: item.name,
+        sku: item.sku || "",
+        barcode: item.barcode || "",
+        variantId: item.variantId || "",
+        variant: item.variant || "",
+        quantity: item.quantity,
+        unitCost: item.costPrice || 0,
+        unitSellingPrice: item.unitPrice || 0,
+        repairJobId: item.repairJobId,
+        repairJobNumber: item.repairJobNumber,
+        repairPartUsageId: item.repairPartUsageId,
+        reason: item.repairJobNumber
+          ? `Repair Part Consumed (${item.repairJobNumber}) · ${invoiceNumber}`
+          : `POS Sale: ${invoiceNumber}`,
+      });
+      deductionsByProduct.set(item.productId, list);
+    }
+
+    for (const svcItem of serviceLinkedPartItems) {
+      const partId = svcItem.linkedRepairPartId!;
+      const partQtyPerSvc = Math.max(1, Math.floor(Number(svcItem.linkedRepairPartQty) || 1));
+      const totalPartQty = svcItem.quantity * partQtyPerSvc;
+      const loadedPart = loadedProducts.get(partId);
+      const unitPartCost =
+        loadedPart?.data?.costPrice ??
+        (partQtyPerSvc > 0 ? (Number(svcItem.costPrice) || 0) / partQtyPerSvc : 0);
+      const list = deductionsByProduct.get(partId) || [];
+      list.push({
+        productId: partId,
+        name: svcItem.linkedRepairPartName || loadedPart?.data?.name || "Repair Part",
+        sku: svcItem.linkedRepairPartSku || loadedPart?.data?.sku || "",
+        barcode: "",
+        variantId: "",
+        variant: "",
+        quantity: totalPartQty,
+        unitCost: unitPartCost,
+        unitSellingPrice: svcItem.unitPrice || 0,
+        repairJobId: svcItem.repairJobId,
+        repairJobNumber: svcItem.repairJobNumber,
+        reason: `Service Part Consumed (${svcItem.name}) · ${invoiceNumber}`,
+      });
+      deductionsByProduct.set(partId, list);
     }
 
     updatedStocks.length = 0;
 
-    for (const [productId, prodItems] of itemsByProduct.entries()) {
+    for (const [productId, prodItems] of deductionsByProduct.entries()) {
       const loaded = loadedProducts.get(productId);
       if (!loaded || !loaded.data) continue;
 
@@ -385,8 +626,16 @@ export async function completeSaleWithServerStockValidation(
         ? prodData.variants.map((v) => ({ ...v }))
         : undefined;
       let runningParentStock = Number(prodData.stockQuantity ?? 0);
+      let runningParentReserved = Math.max(0, Number(prodData.reservedQuantity ?? 0));
 
       for (const item of prodItems) {
+        const partKey =
+          item.repairJobId && item.repairPartUsageId
+            ? `${item.repairJobId}::${item.repairPartUsageId}`
+            : null;
+        const partEntry = partKey ? loadedReservedParts.get(partKey) : undefined;
+        const wasReserved = Boolean(partEntry?.data && partEntry.data.status === "reserved");
+
         let prevLineStock = runningParentStock;
         let nextLineStock = runningParentStock - item.quantity;
 
@@ -396,13 +645,24 @@ export async function completeSaleWithServerStockValidation(
             prevLineStock = Number(nextVariants[vIdx].stockQuantity ?? 0);
             nextLineStock = prevLineStock - item.quantity;
             nextVariants[vIdx].stockQuantity = nextLineStock;
+            if (wasReserved) {
+              const prevVarRes = Math.max(0, Number(nextVariants[vIdx].reservedQuantity ?? 0));
+              nextVariants[vIdx].reservedQuantity = Math.max(0, prevVarRes - item.quantity);
+            }
           }
           runningParentStock = nextVariants.reduce(
             (sum, v) => sum + Number(v.stockQuantity ?? 0),
             0
           );
+          runningParentReserved = nextVariants.reduce(
+            (sum, v) => sum + Math.max(0, Number(v.reservedQuantity ?? 0)),
+            0
+          );
         } else {
           runningParentStock = nextLineStock;
+          if (wasReserved) {
+            runningParentReserved = Math.max(0, runningParentReserved - item.quantity);
+          }
         }
 
         const txId = `stk_${now}_${Math.random().toString(36).substring(2, 7)}`;
@@ -421,11 +681,11 @@ export async function completeSaleWithServerStockValidation(
           quantityDelta: -item.quantity,
           previousStock: prevLineStock,
           newStock: nextLineStock,
-          reason: `POS Sale: ${invoiceNumber}`,
+          reason: item.reason,
           referenceNumber: invoiceNumber,
-          unitCost: item.costPrice || 0,
-          unitSellingPrice: item.unitPrice || 0,
-          totalValueChange: -item.quantity * (item.costPrice || 0),
+          unitCost: item.unitCost || 0,
+          unitSellingPrice: item.unitSellingPrice || 0,
+          totalValueChange: -item.quantity * (item.unitCost || 0),
           notes: `Tender: ${saleData.paymentMethod.toUpperCase()} | Customer: ${
             saleData.customer?.name || "Walk-in Guest"
           }`,
@@ -438,28 +698,85 @@ export async function completeSaleWithServerStockValidation(
           },
           createdAt: now,
         });
+
+        // Mark reserved repair part usage as consumed
+        if (wasReserved && partEntry?.ref) {
+          tx.update(partEntry.ref, {
+            status: "consumed",
+            stockTransactionId: txId,
+            updatedAt: now,
+          });
+        }
       }
 
       const stockPatch: Record<string, unknown> = {
         stockQuantity: runningParentStock,
+        reservedQuantity: runningParentReserved,
         updatedAt: now,
         ...(nextVariants ? { variants: nextVariants } : {}),
       };
 
-      if (loaded.shopExists) {
-        tx.update(loaded.shopProdRef, stockPatch);
+      if (loaded.repairPartExists) {
+        tx.update(loaded.repairPartRef, {
+          stockQuantity: runningParentStock,
+          inStockQty: runningParentStock,
+          reservedQuantity: runningParentReserved,
+          updatedAt: now,
+        });
       }
-      if (loaded.branchExists) {
-        tx.update(loaded.branchProdRef, stockPatch);
-      }
-      if (loaded.rootExists) {
-        tx.update(loaded.rootProdRef, stockPatch);
-      }
+      if (loaded.shopExists) tx.update(loaded.shopProdRef, stockPatch);
+      if (loaded.branchExists) tx.update(loaded.branchProdRef, stockPatch);
+      if (loaded.rootExists) tx.update(loaded.rootProdRef, stockPatch);
 
       updatedStocks.push({
         productId,
         stockQuantity: runningParentStock,
+        reservedQuantity: runningParentReserved,
         ...(nextVariants ? { variants: nextVariants } : {}),
+      });
+    }
+
+    // Phase C3: Mark all linked repair jobs Collected & Locked with timestamped history log
+    for (const [jobId, { ref: jobRef, data: jobData }] of loadedRepairJobs.entries()) {
+      tx.update(jobRef, {
+        status: "collected",
+        isLocked: true,
+        finalSaleId: saleId,
+        finalInvoiceNumber: invoiceNumber,
+        billedAt: now,
+        closedAt: now,
+        balanceDue: 0,
+        totalPaid: Math.max(jobData.totalPaid || 0, jobData.estimatedCost || 0),
+        updatedAt: now,
+      });
+
+      const histId = `hist_${now}_${Math.random().toString(36).substring(2, 6)}`;
+      const histRef = doc(
+        db,
+        SHOPS_COLLECTION,
+        normShopId,
+        REPAIRS_COLLECTION,
+        jobId,
+        "status_history",
+        histId
+      );
+      tx.set(histRef, {
+        id: histId,
+        ticketId: jobId,
+        shopId: normShopId,
+        branchId: saleData.branchId,
+        fromStatus: jobData.status,
+        toStatus: "collected",
+        reason: `Billed and collected via POS Invoice ${invoiceNumber}`,
+        performedBy: {
+          userId: input.cashier?.userId || "cashier",
+          username: input.cashier?.username || "Cashier",
+          role: input.cashier?.role || "cashier",
+          displayName: input.cashier?.displayName || input.cashier?.username || "Cashier",
+        },
+        timestamp: now,
+        createdAt: now,
+        updatedAt: now,
       });
     }
   });
@@ -480,22 +797,20 @@ export async function completeSaleWithServerStockValidation(
       ]);
 
       await Promise.all([
-        ...sanitizedItems
-          .filter((it) => !isServiceOrAdhocProductId(it.productId))
-          .map((item) =>
-            adjustBranchStock(
-              normShopId,
-              saleData.branchId || "main",
-              item.productId,
-              -item.quantity,
-              input.cashier?.userId || "cashier",
-              {
-                variantId: item.variantId,
-                productName: item.name,
-                sku: item.sku,
-              }
-            ).catch(() => {})
-          ),
+        ...stockProductItems.map((item) =>
+          adjustBranchStock(
+            normShopId,
+            saleData.branchId || "main",
+            item.productId,
+            -item.quantity,
+            input.cashier?.userId || "cashier",
+            {
+              variantId: item.variantId,
+              productName: item.name,
+              sku: item.sku,
+            }
+          ).catch(() => {})
+        ),
         saleData.customer?.customerId
           ? awardLoyaltyPoints(
               normShopId,

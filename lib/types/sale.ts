@@ -12,14 +12,26 @@
  */
 
 import type { AppliedPromotion, SalePromotionSummary } from "./promotion";
+import type { BillLineType } from "./serviceCatalogue";
 
+export interface LinkedRepairJobSaleSummary {
+  jobId: string;
+  jobNumber: string;
+  deviceLabel?: string;
+  advanceApplied: number;
+  isWarrantyRework?: boolean;
+}
 
 export interface SaleItemSnapshot {
-  productId: string;           // Reference to original product ID
-  name: string;                // Product name at time of sale
+  /** Explicit bill line type: "product" (touches stock) or "service" (never touches stock) */
+  lineType?: BillLineType;
+  /** Optional Service Catalogue ID when lineType === "service" */
+  serviceId?: string;
+  productId: string;           // Reference to original product ID or service ID
+  name: string;                // Product or service name at time of sale
   variant?: string;            // Variant label / description (e.g. "256GB / Space Gray")
   variantId?: string;          // Optional variant ID if applicable
-  sku: string;                 // Product or variant SKU
+  sku: string;                 // Product or variant SKU (or "SVC" for services)
   barcode?: string;            // Barcode scanned / used
   unitPrice: number;           // Unit selling price at time of sale (after any promotion)
   originalUnitPrice?: number;  // Catalog selling price prior to promotion (when promoted)
@@ -28,7 +40,21 @@ export interface SaleItemSnapshot {
   quantity: number;            // Quantity purchased
   discount: number;            // Discount allocated to this line item
   subtotal: number;            // Line total: (unitPrice * quantity) - discount
-  unit?: string;               // Measurement unit: e.g. "pcs", "kg", "box"
+  /** Whether tax/SST applies to this line (defaults true for products, configurable per service) */
+  taxable?: boolean;
+  /** Optional repair job linkage */
+  repairJobId?: string;
+  repairJobNumber?: string;
+  /** Optional reserved repair part usage ID (converted from reserved -> consumed on checkout) */
+  repairPartUsageId?: string;
+  /** Optional Repair Parts Stock item linked to a Service Catalogue line (deducted from `repair_parts` on checkout) */
+  linkedRepairPartId?: string;
+  linkedRepairPartName?: string;
+  linkedRepairPartSku?: string;
+  /** Units of linkedRepairPartId consumed per 1 unit of service (default 1) */
+  linkedRepairPartQty?: number;
+  isWarrantyZero?: boolean;
+  unit?: string;               // Measurement unit: e.g. "pcs", "service"
   brand?: string;              // Product brand
   categoryName?: string;       // Category name snapshot
   imageUrl?: string;           // Product image snapshot
@@ -45,13 +71,14 @@ export interface SplitPaymentEntry {
 }
 
 export interface SaleReturnItem {
+  lineType?: BillLineType;
   productId: string;
   name: string;
   sku: string;
   quantity: number;            // Number of units returned
   unitPrice: number;           // Original selling unit price
   refundAmount: number;        // Total refund for this line (qty * unitPrice - discount share)
-  restock: boolean;            // Whether the item is put back into shop inventory
+  restock: boolean;            // Whether the item is put back into shop inventory (false for services)
   condition?: "good" | "damaged" | "defective";
 }
 
@@ -189,6 +216,11 @@ export interface SaleRecord {
   // Promotions applied at checkout (absent on pre-promotion sales — fully backward compatible)
   promotionSummary?: SalePromotionSummary;
 
+  // Unified Repair Job Linkage & Advance Payment Deductions (absent on ordinary product-only sales)
+  linkedRepairJobs?: LinkedRepairJobSaleSummary[];
+  advancePaidAmount?: number;   // Sum of deposits/advances already collected on linked repair jobs
+  balanceCollected?: number;    // Net balance collected at checkout = max(0, grandTotal - advancePaidAmount)
+
   // Timestamps
   createdAt: number;           // Unix millisecond timestamp
   createdAtISO: string;        // ISO 8601 string for human-readable audit
@@ -196,6 +228,7 @@ export interface SaleRecord {
 }
 
 export interface ProcessReturnItemInput {
+  lineType?: BillLineType;
   productId: string;
   name: string;
   sku: string;
@@ -289,6 +322,9 @@ export interface CreateSaleInput {
   };
   notes?: string;
   promotionSummary?: SalePromotionSummary;
+  linkedRepairJobs?: LinkedRepairJobSaleSummary[];
+  advancePaidAmount?: number;
+  balanceCollected?: number;
 }
 
 export interface SalesFilterOptions {

@@ -24,6 +24,8 @@ interface PaymentModalProps {
   discountAmount: number;
   taxAmount: number;
   grandTotal: number;
+  advanceDeduction?: number;
+  balanceDue?: number;
   initialMethod?: "cash" | "card" | "bank" | "mobile";
   initialCashTendered?: string;
   currency?: string;
@@ -35,49 +37,52 @@ export default function PaymentModal({
   onCompleteSale,
   cart,
   grandTotal,
+  advanceDeduction = 0,
+  balanceDue,
   initialMethod = "cash",
   initialCashTendered,
   currency = "LKR",
 }: PaymentModalProps) {
+  const payableAmount = balanceDue !== undefined ? balanceDue : Math.max(0, grandTotal - advanceDeduction);
   const [activeTab, setActiveTab] = useState<"cash" | "card" | "bank" | "mobile">(initialMethod);
-  const [cashTendered, setCashTendered] = useState<string>(grandTotal.toFixed(2));
+  const [cashTendered, setCashTendered] = useState<string>(payableAmount.toFixed(2));
   const [isProcessingCard, setIsProcessingCard] = useState(false);
   const [cardApproved, setCardApproved] = useState(false);
 
-  // Sync when modal opens or grandTotal / initialMethod changes
+  // Sync when modal opens or payableAmount / initialMethod changes
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialMethod);
       if (initialCashTendered !== undefined && initialCashTendered !== "") {
         setCashTendered(initialCashTendered);
       } else {
-        setCashTendered(grandTotal.toFixed(2));
+        setCashTendered(payableAmount.toFixed(2));
       }
       setIsProcessingCard(false);
       setCardApproved(false);
     }
-  }, [isOpen, grandTotal, initialMethod, initialCashTendered]);
+  }, [isOpen, payableAmount, initialMethod, initialCashTendered]);
 
   if (!isOpen) return null;
 
   const tenderedVal = parseFloat(cashTendered) || 0;
-  const diff = tenderedVal - grandTotal;
+  const diff = tenderedVal - payableAmount;
   const changeDue = Math.max(0, diff);
   const shortfall = Math.max(0, -diff);
-  const isCashSufficient = tenderedVal >= grandTotal - 0.001;
+  const isCashSufficient = tenderedVal >= payableAmount - 0.001;
   const totalItems = cart.reduce((acc, c) => acc + c.quantity, 0);
 
   // Compute smart minimalistic quick cash presets
-  const roundedTen = Math.ceil(grandTotal / 10) * 10;
-  const roundedHundred = Math.ceil(grandTotal / 100) * 100;
+  const roundedTen = Math.ceil(payableAmount / 10) * 10;
+  const roundedHundred = Math.ceil(payableAmount / 100) * 100;
   const presetCandidates = [
-    roundedTen > grandTotal ? roundedTen : null,
-    roundedHundred > grandTotal ? roundedHundred : null,
+    roundedTen > payableAmount ? roundedTen : null,
+    roundedHundred > payableAmount ? roundedHundred : null,
     500,
     1000,
     2000,
     5000,
-  ].filter((v): v is number => v !== null && v >= grandTotal);
+  ].filter((v): v is number => v !== null && v >= payableAmount);
   const uniquePresets = Array.from(new Set(presetCandidates)).slice(0, 4);
 
   const handleQuickCash = (amount: number) => {
@@ -90,7 +95,7 @@ export default function PaymentModal({
       setIsProcessingCard(false);
       setCardApproved(true);
       setTimeout(() => {
-        onCompleteSale("card", grandTotal, 0);
+        onCompleteSale("card", payableAmount, 0);
       }, 600);
     }, 900);
   };
@@ -156,19 +161,42 @@ export default function PaymentModal({
           })}
         </div>
 
+        {/* Advance Payment Deduction Banner */}
+        {advanceDeduction > 0 && (
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px]">
+            <div className="flex items-center gap-3 text-zinc-300">
+              <span>
+                Bill Total:{" "}
+                <strong className="font-mono text-white">
+                  {currency} {grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </strong>
+              </span>
+              <span className="text-emerald-400">
+                Advance Paid:{" "}
+                <strong className="font-mono">
+                  -{currency} {advanceDeduction.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </strong>
+              </span>
+            </div>
+            <span className="font-mono font-bold text-white shrink-0">
+              Due: {currency} {payableAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+          </div>
+        )}
+
         {/* ── CASH TAB: Minimalist Split Cash Balance View ── */}
         {activeTab === "cash" && (
           <div className="space-y-3.5 animate-in fade-in duration-150">
             {/* 3-Column Unified Live Cash Balance Card */}
             <div className="grid grid-cols-3 gap-2 p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.08]">
-              {/* Col 1: Bill Total */}
+              {/* Col 1: Balance Due */}
               <div className="pr-2 border-r border-white/[0.07] flex flex-col justify-between">
                 <span className="text-[10px] uppercase tracking-wider font-semibold text-zinc-400">
-                  Total Due
+                  {advanceDeduction > 0 ? "Balance Due" : "Total Due"}
                 </span>
                 <div className="text-sm sm:text-base font-bold font-mono text-white tracking-tight mt-1.5">
                   <span className="text-[10px] text-zinc-500 mr-1">{currency}</span>
-                  {grandTotal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {payableAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
               </div>
 
@@ -180,7 +208,7 @@ export default function PaymentModal({
                   </span>
                   <button
                     type="button"
-                    onClick={() => handleQuickCash(grandTotal)}
+                    onClick={() => handleQuickCash(payableAmount)}
                     className="text-[10px] text-emerald-400 hover:underline cursor-pointer"
                   >
                     Exact
@@ -237,9 +265,9 @@ export default function PaymentModal({
               <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => handleQuickCash(grandTotal)}
+                  onClick={() => handleQuickCash(payableAmount)}
                   className={`px-2.5 py-1 rounded-lg border text-xs font-mono font-medium transition-all cursor-pointer ${
-                    Math.abs(tenderedVal - grandTotal) < 0.01
+                    Math.abs(tenderedVal - payableAmount) < 0.01
                       ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
                       : "bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300"
                   }`}
@@ -295,7 +323,7 @@ export default function PaymentModal({
                 onClick={handleConfirmCash}
                 className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 text-white text-xs font-bold font-mono flex items-center gap-2 shadow-lg shadow-emerald-600/20 transition-all cursor-pointer shrink-0"
               >
-                <span>Complete • {currency} {grandTotal.toFixed(2)}</span>
+                <span>Complete • {currency} {payableAmount.toFixed(2)}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -323,7 +351,7 @@ export default function PaymentModal({
               </div>
               <div className="text-right font-mono">
                 <div className="text-[10px] text-zinc-500 uppercase">Amount</div>
-                <div className="text-sm font-bold text-white">{currency} {grandTotal.toFixed(2)}</div>
+                <div className="text-sm font-bold text-white">{currency} {payableAmount.toFixed(2)}</div>
               </div>
             </div>
 
@@ -346,7 +374,7 @@ export default function PaymentModal({
               ) : (
                 <>
                   <Zap className="w-3.5 h-3.5" />
-                  <span>Charge Card • {currency} {grandTotal.toFixed(2)}</span>
+                  <span>Charge Card • {currency} {payableAmount.toFixed(2)}</span>
                 </>
               )}
             </button>
@@ -365,17 +393,17 @@ export default function PaymentModal({
               </div>
               <div className="text-right font-mono">
                 <div className="text-[10px] text-zinc-500 uppercase">Amount</div>
-                <div className="text-sm font-bold text-white">{currency} {grandTotal.toFixed(2)}</div>
+                <div className="text-sm font-bold text-white">{currency} {payableAmount.toFixed(2)}</div>
               </div>
             </div>
 
             <button
               type="button"
-              onClick={() => onCompleteSale("bank-transfer", grandTotal, 0)}
+              onClick={() => onCompleteSale("bank-transfer", payableAmount, 0)}
               className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold font-mono flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Confirm Transfer • {currency} {grandTotal.toFixed(2)}</span>
+              <span>Confirm Transfer • {currency} {payableAmount.toFixed(2)}</span>
             </button>
           </div>
         )}
@@ -402,17 +430,17 @@ export default function PaymentModal({
               </div>
               <div className="text-right font-mono">
                 <div className="text-[10px] text-zinc-500 uppercase">Amount</div>
-                <div className="text-sm font-bold text-white">{currency} {grandTotal.toFixed(2)}</div>
+                <div className="text-sm font-bold text-white">{currency} {payableAmount.toFixed(2)}</div>
               </div>
             </div>
 
             <button
               type="button"
-              onClick={() => onCompleteSale("mobile-qr", grandTotal, 0)}
+              onClick={() => onCompleteSale("mobile-qr", payableAmount, 0)}
               className="w-full py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold font-mono flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Confirm QR Payment • {currency} {grandTotal.toFixed(2)}</span>
+              <span>Confirm QR Payment • {currency} {payableAmount.toFixed(2)}</span>
             </button>
           </div>
         )}

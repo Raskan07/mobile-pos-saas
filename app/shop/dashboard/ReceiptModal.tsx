@@ -50,6 +50,8 @@ interface ReceiptModalProps {
   discountAmount?: number;
   taxAmount?: number;
   grandTotal?: number;
+  advancePaidAmount?: number;
+  balanceCollected?: number;
   paymentMethod?: "Cash" | "Card" | string;
   cashTendered?: number;
   changeDue?: number;
@@ -71,6 +73,8 @@ export default function ReceiptModal({
   discountAmount = 0,
   taxAmount = 0,
   grandTotal = 0,
+  advancePaidAmount = 0,
+  balanceCollected,
   paymentMethod = "Cash",
   cashTendered,
   changeDue,
@@ -88,6 +92,12 @@ export default function ReceiptModal({
   const finalDiscountAmount = persistedSale ? persistedSale.discountAmount : discountAmount;
   const finalTaxAmount = persistedSale ? persistedSale.taxAmount : taxAmount;
   const finalGrandTotal = persistedSale ? persistedSale.grandTotal : grandTotal;
+  const finalAdvancePaid = persistedSale
+    ? persistedSale.advancePaidAmount || 0
+    : advancePaidAmount || 0;
+  const finalBalanceCollected = persistedSale
+    ? persistedSale.balanceCollected ?? Math.max(0, finalGrandTotal - finalAdvancePaid)
+    : balanceCollected ?? Math.max(0, finalGrandTotal - finalAdvancePaid);
   const finalPaymentMethod = persistedSale
     ? persistedSale.paymentMethod === "cash"
       ? "Cash"
@@ -187,6 +197,8 @@ export default function ReceiptModal({
     if (persistedSale && persistedSale.items.length > 0) {
       return persistedSale.items.map((item, idx) => ({
         key: `${item.productId}-${idx}`,
+        lineType: (item.lineType === "service" ? "service" : "product") as "product" | "service",
+        repairJobNumber: item.repairJobNumber,
         name: item.name,
         variant: item.variant || "",
         sku: item.sku,
@@ -199,15 +211,17 @@ export default function ReceiptModal({
         subtotal: item.subtotal,
       }));
     }
-    return cart.map((item) => {
-      const unitPrice = item.customPrice ?? item.product.price;
+    return cart.map((item, idx) => {
+      const unitPrice = item.isWarrantyZero ? 0 : item.customPrice ?? item.product.price;
       const lineGross = unitPrice * item.quantity;
       const itemDisc =
         item.itemDiscountType === "percentage"
           ? Math.min(lineGross, (lineGross * (item.itemDiscountValue || 0)) / 100)
           : Math.min(lineGross, item.itemDiscountValue || 0);
       return {
-        key: item.product.id,
+        key: `${item.lineKey || item.product.id}-${idx}`,
+        lineType: (item.lineType === "service" ? "service" : "product") as "product" | "service",
+        repairJobNumber: item.repairJobNumber,
         name: item.product.name,
         variant: item.variant || item.product.specs,
         sku: item.product.sku,
@@ -275,6 +289,8 @@ export default function ReceiptModal({
         customerName: savedCustomerName || undefined,
         customerPhone: whatsappPhone,
         items: printableItems.map((it) => ({
+          lineType: it.lineType,
+          repairJobNumber: it.repairJobNumber,
           name: it.name,
           variant: it.variant,
           sku: it.sku,
@@ -295,6 +311,8 @@ export default function ReceiptModal({
         taxRateDisplay,
         taxAmount: finalTaxAmount,
         grandTotal: finalGrandTotal,
+        advancePaidAmount: finalAdvancePaid > 0 ? finalAdvancePaid : undefined,
+        balanceCollected: finalAdvancePaid > 0 ? finalBalanceCollected : undefined,
         cashReceived: finalCashTendered,
         change: finalChangeDue,
         currency,
@@ -487,6 +505,14 @@ export default function ReceiptModal({
                       </span>
                     </div>
                   )}
+                {persistedSale?.linkedRepairJobs && persistedSale.linkedRepairJobs.length > 0 && (
+                  <div className="thermal-row flex justify-between items-baseline gap-2">
+                    <span className="font-semibold text-black">Repair Job:</span>
+                    <span className="font-extrabold text-black text-right">
+                      {persistedSale.linkedRepairJobs.map((j) => j.jobNumber).join(", ")}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Line Items Header */}
@@ -495,60 +521,91 @@ export default function ReceiptModal({
                 <span className="shrink-0">Amount</span>
               </div>
 
-              {/* Line Items List */}
+              {/* Line Items List (Separated into PRODUCTS & SERVICES when both exist) */}
               <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-2">
-                {printableItems.map((item) => (
-                  <div key={item.key} className="text-[12px]">
-                    <div className="font-extrabold text-black leading-snug break-words">
-                      {item.name}
-                    </div>
-                    {(receiptSettings.showItemVariant ||
-                      receiptSettings.showItemSku) &&
-                      (item.variant || item.sku) && (
-                        <div className="text-[10.5px] font-semibold text-black leading-snug">
-                          {receiptSettings.showItemVariant && item.variant
-                            ? item.variant
-                            : ""}
-                          {receiptSettings.showItemVariant &&
-                          item.variant &&
-                          receiptSettings.showItemSku &&
-                          item.sku
-                            ? " • "
-                            : ""}
-                          {receiptSettings.showItemSku && item.sku
-                            ? `SKU: ${item.sku}`
+                {(() => {
+                  const productItems = printableItems.filter((i) => i.lineType !== "service");
+                  const serviceItems = printableItems.filter((i) => i.lineType === "service");
+                  const showSections = productItems.length > 0 && serviceItems.length > 0;
+
+                  const renderItemRow = (item: (typeof printableItems)[number]) => (
+                    <div key={item.key} className="text-[12px]">
+                      <div className="font-extrabold text-black leading-snug break-words">
+                        {item.name}
+                        {item.repairJobNumber ? ` (${item.repairJobNumber})` : ""}
+                      </div>
+                      {(receiptSettings.showItemVariant ||
+                        receiptSettings.showItemSku) &&
+                        (item.variant || item.sku) && (
+                          <div className="text-[10.5px] font-semibold text-black leading-snug">
+                            {receiptSettings.showItemVariant && item.variant
+                              ? item.variant
+                              : ""}
+                            {receiptSettings.showItemVariant &&
+                            item.variant &&
+                            receiptSettings.showItemSku &&
+                            item.sku &&
+                            item.lineType !== "service"
+                              ? " • "
+                              : ""}
+                            {receiptSettings.showItemSku &&
+                            item.sku &&
+                            item.lineType !== "service"
+                              ? `SKU: ${item.sku}`
+                              : ""}
+                          </div>
+                        )}
+                      <div className="thermal-row flex justify-between items-baseline gap-2 mt-0.5 text-[11.5px] text-black">
+                        <span className="font-semibold min-w-0">
+                          {item.quantity} × {formatMoney(item.unitPrice)}
+                          {item.originalUnitPrice &&
+                            item.originalUnitPrice > item.unitPrice && (
+                              <span className="ml-1 line-through font-normal">
+                                {formatMoney(item.originalUnitPrice)}
+                              </span>
+                            )}
+                        </span>
+                        <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
+                          {formatMoney(item.subtotal)}
+                        </span>
+                      </div>
+                      {item.promotionName && (
+                        <div className="text-[10.5px] font-bold text-black">
+                          Promo: {item.promotionName}
+                          {item.promotionDiscountLabel
+                            ? ` (${item.promotionDiscountLabel})`
                             : ""}
                         </div>
                       )}
-                    <div className="thermal-row flex justify-between items-baseline gap-2 mt-0.5 text-[11.5px] text-black">
-                      <span className="font-semibold min-w-0">
-                        {item.quantity} × {formatMoney(item.unitPrice)}
-                        {item.originalUnitPrice &&
-                          item.originalUnitPrice > item.unitPrice && (
-                            <span className="ml-1 line-through font-normal">
-                              {formatMoney(item.originalUnitPrice)}
-                            </span>
-                          )}
-                      </span>
-                      <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
-                        {formatMoney(item.subtotal)}
-                      </span>
+                      {item.discount > 0 && (
+                        <div className="text-[10.5px] font-bold text-black">
+                          - {formatMoney(item.discount)} (Item Disc.)
+                        </div>
+                      )}
                     </div>
-                    {item.promotionName && (
-                      <div className="text-[10.5px] font-bold text-black">
-                        Promo: {item.promotionName}
-                        {item.promotionDiscountLabel
-                          ? ` (${item.promotionDiscountLabel})`
-                          : ""}
-                      </div>
-                    )}
-                    {item.discount > 0 && (
-                      <div className="text-[10.5px] font-bold text-black">
-                        - {formatMoney(item.discount)} (Item Disc.)
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+
+                  if (showSections) {
+                    return (
+                      <>
+                        <div className="space-y-2">
+                          <div className="text-[10px] font-black uppercase tracking-wider border-b border-black pb-0.5 text-black">
+                            Products ({productItems.length})
+                          </div>
+                          {productItems.map(renderItemRow)}
+                        </div>
+                        <div className="space-y-2 pt-1.5 border-t border-dashed border-black">
+                          <div className="text-[10px] font-black uppercase tracking-wider border-b border-black pb-0.5 text-black">
+                            Services ({serviceItems.length})
+                          </div>
+                          {serviceItems.map(renderItemRow)}
+                        </div>
+                      </>
+                    );
+                  }
+
+                  return printableItems.map(renderItemRow);
+                })()}
               </div>
 
               {/* Totals Breakdown */}
@@ -605,6 +662,22 @@ export default function ReceiptModal({
                     {formatMoney(finalGrandTotal)}
                   </span>
                 </div>
+                {finalAdvancePaid > 0 && (
+                  <>
+                    <div className="thermal-row flex justify-between items-baseline gap-2 text-[11.5px] font-bold text-black">
+                      <span>Advance Paid</span>
+                      <span className="shrink-0 whitespace-nowrap">
+                        -{formatMoney(finalAdvancePaid)}
+                      </span>
+                    </div>
+                    <div className="thermal-row flex justify-between items-baseline gap-2 text-[12.5px] font-black text-black">
+                      <span>BALANCE PAID</span>
+                      <span className="shrink-0 whitespace-nowrap">
+                        {formatMoney(finalBalanceCollected)}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Cash Tendered / Change */}
@@ -614,7 +687,10 @@ export default function ReceiptModal({
                     <div className="thermal-row flex justify-between items-baseline gap-2 text-black">
                       <span className="font-semibold">Cash Tendered</span>
                       <span className="font-bold shrink-0 whitespace-nowrap">
-                        {formatMoney(finalCashTendered ?? finalGrandTotal)}
+                        {formatMoney(
+                          finalCashTendered ??
+                            (finalAdvancePaid > 0 ? finalBalanceCollected : finalGrandTotal)
+                        )}
                       </span>
                     </div>
                     <div className="thermal-row flex justify-between items-baseline gap-2 font-extrabold text-black">

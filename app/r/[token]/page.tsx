@@ -268,52 +268,83 @@ export default function PublicDigitalReceiptPage() {
             <span className="shrink-0">Amount</span>
           </div>
 
-          {/* Line Items List */}
+          {/* Line Items List (Separated into PRODUCTS & SERVICES when both exist) */}
           <div className="border-b border-dashed border-black pb-2.5 mb-2.5 space-y-2">
-            {receipt.items.map((item, idx) => (
-              <div key={`${item.sku || item.name}-${idx}`} className="text-[12px]">
-                <div className="font-extrabold text-black leading-snug break-words">
-                  {item.name}
-                </div>
-                {(receiptSettings.showItemVariant || receiptSettings.showItemSku) &&
-                  (item.variant || item.sku) && (
-                    <div className="text-[10.5px] font-semibold text-black leading-snug">
-                      {receiptSettings.showItemVariant && item.variant ? item.variant : ""}
-                      {receiptSettings.showItemVariant &&
-                      item.variant &&
-                      receiptSettings.showItemSku &&
-                      item.sku
-                        ? " • "
-                        : ""}
-                      {receiptSettings.showItemSku && item.sku ? `SKU: ${item.sku}` : ""}
+            {(() => {
+              const productItems = receipt.items.filter((i) => i.lineType !== "service");
+              const serviceItems = receipt.items.filter((i) => i.lineType === "service");
+              const showSections = productItems.length > 0 && serviceItems.length > 0;
+
+              const renderItemRow = (item: (typeof receipt.items)[number], idx: number) => (
+                <div key={`${item.sku || item.name}-${idx}`} className="text-[12px]">
+                  <div className="font-extrabold text-black leading-snug break-words">
+                    {item.name}
+                    {item.repairJobNumber ? ` (${item.repairJobNumber})` : ""}
+                  </div>
+                  {(receiptSettings.showItemVariant || receiptSettings.showItemSku) &&
+                    (item.variant || item.sku) && (
+                      <div className="text-[10.5px] font-semibold text-black leading-snug">
+                        {receiptSettings.showItemVariant && item.variant ? item.variant : ""}
+                        {receiptSettings.showItemVariant &&
+                        item.variant &&
+                        receiptSettings.showItemSku &&
+                        item.sku &&
+                        item.lineType !== "service"
+                          ? " • "
+                          : ""}
+                        {receiptSettings.showItemSku && item.sku && item.lineType !== "service"
+                          ? `SKU: ${item.sku}`
+                          : ""}
+                      </div>
+                    )}
+                  <div className="thermal-row flex justify-between items-baseline gap-2 mt-0.5 text-[11.5px] text-black">
+                    <span className="font-semibold min-w-0">
+                      {item.quantity} × {formatMoney(item.unitPrice)}
+                      {item.originalUnitPrice && item.originalUnitPrice > item.unitPrice && (
+                        <span className="ml-1 line-through font-normal">
+                          {formatMoney(item.originalUnitPrice)}
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
+                      {formatMoney(item.subtotal)}
+                    </span>
+                  </div>
+                  {item.promotionName && (
+                    <div className="text-[10.5px] font-bold text-black">
+                      Promo: {item.promotionName}
+                      {item.promotionDiscountLabel ? ` (${item.promotionDiscountLabel})` : ""}
                     </div>
                   )}
-                <div className="thermal-row flex justify-between items-baseline gap-2 mt-0.5 text-[11.5px] text-black">
-                  <span className="font-semibold min-w-0">
-                    {item.quantity} × {formatMoney(item.unitPrice)}
-                    {item.originalUnitPrice && item.originalUnitPrice > item.unitPrice && (
-                      <span className="ml-1 line-through font-normal">
-                        {formatMoney(item.originalUnitPrice)}
-                      </span>
-                    )}
-                  </span>
-                  <span className="font-extrabold text-black shrink-0 whitespace-nowrap">
-                    {formatMoney(item.subtotal)}
-                  </span>
+                  {item.discount > 0 && (
+                    <div className="text-[10.5px] font-bold text-black">
+                      - {formatMoney(item.discount)} (Item Disc.)
+                    </div>
+                  )}
                 </div>
-                {item.promotionName && (
-                  <div className="text-[10.5px] font-bold text-black">
-                    Promo: {item.promotionName}
-                    {item.promotionDiscountLabel ? ` (${item.promotionDiscountLabel})` : ""}
-                  </div>
-                )}
-                {item.discount > 0 && (
-                  <div className="text-[10.5px] font-bold text-black">
-                    - {formatMoney(item.discount)} (Item Disc.)
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+
+              if (showSections) {
+                return (
+                  <>
+                    <div className="space-y-2">
+                      <div className="text-[10px] font-black uppercase tracking-wider border-b border-black pb-0.5 text-black">
+                        Products ({productItems.length})
+                      </div>
+                      {productItems.map(renderItemRow)}
+                    </div>
+                    <div className="space-y-2 pt-1.5 border-t border-dashed border-black">
+                      <div className="text-[10px] font-black uppercase tracking-wider border-b border-black pb-0.5 text-black">
+                        Services ({serviceItems.length})
+                      </div>
+                      {serviceItems.map(renderItemRow)}
+                    </div>
+                  </>
+                );
+              }
+
+              return receipt.items.map(renderItemRow);
+            })()}
           </div>
 
           {/* Totals Breakdown */}
@@ -366,6 +397,25 @@ export default function PublicDigitalReceiptPage() {
                 {formatMoney(receipt.grandTotal)}
               </span>
             </div>
+            {typeof receipt.advancePaidAmount === "number" && receipt.advancePaidAmount > 0 && (
+              <>
+                <div className="thermal-row flex justify-between items-baseline gap-2 text-[11.5px] font-bold text-black">
+                  <span>Advance Paid</span>
+                  <span className="shrink-0 whitespace-nowrap">
+                    -{formatMoney(receipt.advancePaidAmount)}
+                  </span>
+                </div>
+                <div className="thermal-row flex justify-between items-baseline gap-2 text-[12.5px] font-black text-black">
+                  <span>BALANCE PAID</span>
+                  <span className="shrink-0 whitespace-nowrap">
+                    {formatMoney(
+                      receipt.balanceCollected ??
+                        Math.max(0, receipt.grandTotal - receipt.advancePaidAmount)
+                    )}
+                  </span>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Cash Tendered / Change */}

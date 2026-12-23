@@ -566,7 +566,7 @@ export default function ShopSalesLedgerPage() {
     sale.items.forEach((item) => {
       initialItemsState[item.productId] = {
         quantity: 0,
-        restock: true,
+        restock: item.lineType !== "service",
         condition: "good",
       };
     });
@@ -618,13 +618,14 @@ export default function ShopSalesLedgerPage() {
         if (itemState && itemState.quantity > 0) {
           const lineRefund = (item.subtotal / item.quantity) * itemState.quantity;
           itemsToReturn.push({
+            lineType: item.lineType === "service" ? "service" : "product",
             productId: item.productId,
             name: item.name,
             sku: item.sku,
             quantity: itemState.quantity,
             unitPrice: item.unitPrice,
             refundAmount: lineRefund,
-            restock: itemState.restock,
+            restock: item.lineType === "service" ? false : itemState.restock,
             condition: itemState.condition,
           });
         }
@@ -674,7 +675,7 @@ export default function ShopSalesLedgerPage() {
     sale.items.forEach((item) => {
       initialItemsState[item.productId] = {
         quantity: 0,
-        restock: true,
+        restock: item.lineType !== "service",
         condition: "good",
       };
     });
@@ -1881,49 +1882,114 @@ export default function ShopSalesLedgerPage() {
                 </div>
               </div>
 
-              {/* Items Snapshot Table */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Item Snapshots ({selectedSale.items.length})
+              {/* Items Snapshot Table (Separates Products & Services into two sections when both exist) */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Bill Lines ({selectedSale.items.length})
+                  </div>
+                  {selectedSale.linkedRepairJobs && selectedSale.linkedRepairJobs.length > 0 && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {selectedSale.linkedRepairJobs.map((rj) => (
+                        <span
+                          key={rj.jobId}
+                          className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-orange-500/15 text-orange-300 border border-orange-500/30"
+                        >
+                          Repair {rj.jobNumber}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                <div className="rounded-xl border border-zinc-800 overflow-hidden">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="bg-zinc-950/60 text-[10px] uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
-                        <th className="py-2.5 px-3">Item & Variant</th>
-                        <th className="py-2.5 px-3">SKU</th>
-                        <th className="py-2.5 px-3 text-right">Unit Price</th>
-                        <th className="py-2.5 px-3 text-center">Qty</th>
-                        <th className="py-2.5 px-3 text-right">Subtotal</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-zinc-800/60">
-                      {selectedSale.items.map((item, idx) => (
-                        <tr key={item.productId + idx} className="hover:bg-zinc-800/20">
-                          <td className="py-2.5 px-3">
-                            <div className="font-medium text-zinc-200">{item.name}</div>
-                            {item.variant && (
-                              <div className="text-[10px] text-zinc-500">Variant: {item.variant}</div>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-400">
-                            {item.sku || "N/A"}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-zinc-300">
-                            {fmt(item.unitPrice)}
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-mono font-medium text-zinc-200">
-                            {item.quantity}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-medium text-zinc-200">
-                            {fmt(item.subtotal)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                {(() => {
+                  const prodLines = selectedSale.items.filter((i) => i.lineType !== "service");
+                  const svcLines = selectedSale.items.filter((i) => i.lineType === "service");
+                  const renderItemsTable = (
+                    rows: typeof selectedSale.items,
+                    sectionTitle?: string,
+                    accentClass?: string
+                  ) => (
+                    <div className="rounded-xl border border-zinc-800 overflow-hidden">
+                      {sectionTitle && (
+                        <div className={`px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider border-b border-zinc-800 ${accentClass || "bg-zinc-900/70 text-zinc-300"}`}>
+                          {sectionTitle}
+                        </div>
+                      )}
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="bg-zinc-950/60 text-[10px] uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
+                            <th className="py-2.5 px-3">Item & Type</th>
+                            <th className="py-2.5 px-3">SKU / Job</th>
+                            <th className="py-2.5 px-3 text-right">Unit Price</th>
+                            <th className="py-2.5 px-3 text-center">Qty</th>
+                            <th className="py-2.5 px-3 text-right">Subtotal</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-800/60">
+                          {rows.map((item, idx) => (
+                            <tr key={`${item.productId}-${idx}`} className="hover:bg-zinc-800/20">
+                              <td className="py-2.5 px-3">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span
+                                    className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded border ${
+                                      item.lineType === "service"
+                                        ? "bg-orange-500/15 text-orange-300 border-orange-500/30"
+                                        : "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
+                                    }`}
+                                  >
+                                    {item.lineType === "service" ? "Service" : "Product"}
+                                  </span>
+                                  <span className="font-medium text-zinc-200">{item.name}</span>
+                                </div>
+                                {item.variant && (
+                                  <div className="text-[10px] text-zinc-500 mt-0.5">
+                                    {item.variant}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-400">
+                                {item.repairJobNumber ? (
+                                  <span className="text-amber-300">{item.repairJobNumber}</span>
+                                ) : (
+                                  item.sku || "N/A"
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono text-zinc-300">
+                                {fmt(item.unitPrice)}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono font-medium text-zinc-200">
+                                {item.quantity}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-medium text-zinc-200">
+                                {fmt(item.subtotal)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+
+                  if (prodLines.length > 0 && svcLines.length > 0) {
+                    return (
+                      <div className="space-y-3">
+                        {renderItemsTable(
+                          prodLines,
+                          `Products (${prodLines.length})`,
+                          "bg-indigo-500/10 text-indigo-300"
+                        )}
+                        {renderItemsTable(
+                          svcLines,
+                          `Services (${svcLines.length})`,
+                          "bg-orange-500/10 text-orange-300"
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return renderItemsTable(selectedSale.items);
+                })()}
               </div>
 
               {/* Financial Breakdown */}
@@ -1953,6 +2019,24 @@ export default function ShopSalesLedgerPage() {
                   <span>Grand Total</span>
                   <span className="font-mono text-zinc-100">{fmt(selectedSale.grandTotal)}</span>
                 </div>
+                {typeof selectedSale.advancePaidAmount === "number" &&
+                  selectedSale.advancePaidAmount > 0 && (
+                    <div className="pt-1.5 space-y-1 text-xs">
+                      <div className="flex justify-between text-emerald-400">
+                        <span>Repair Advance Applied</span>
+                        <span className="font-mono">-{fmt(selectedSale.advancePaidAmount)}</span>
+                      </div>
+                      <div className="flex justify-between font-bold text-orange-300">
+                        <span>Balance Collected</span>
+                        <span className="font-mono">
+                          {fmt(
+                            selectedSale.balanceCollected ??
+                              Math.max(0, selectedSale.grandTotal - selectedSale.advancePaidAmount)
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
                 {selectedSale.paymentMethod.toLowerCase() === "cash" && selectedSale.cashReceived !== undefined && (
                   <div className="pt-2 border-t border-dashed border-zinc-800 space-y-1 text-[11px]">
@@ -2232,8 +2316,19 @@ export default function ShopSalesLedgerPage() {
                       >
                         <div className="flex justify-between items-start">
                           <div>
-                            <div className="font-medium text-zinc-200">{item.name}</div>
-                            <div className="text-[10px] text-zinc-500">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`text-[9px] font-bold uppercase px-1.5 py-0.2 rounded border ${
+                                  item.lineType === "service"
+                                    ? "bg-orange-500/15 text-orange-300 border-orange-500/30"
+                                    : "bg-indigo-500/15 text-indigo-300 border-indigo-500/30"
+                                }`}
+                              >
+                                {item.lineType === "service" ? "Service" : "Product"}
+                              </span>
+                              <span className="font-medium text-zinc-200">{item.name}</span>
+                            </div>
+                            <div className="text-[10px] text-zinc-500 mt-0.5">
                               Unit Price: {fmt(item.unitPrice)} • Remaining: {returnable} of {item.quantity}
                             </div>
                           </div>
@@ -2278,26 +2373,32 @@ export default function ShopSalesLedgerPage() {
                           </div>
                         </div>
 
-                        {/* Restock checkbox */}
+                        {/* Restock checkbox (product lines only; service lines never touch stock) */}
                         {currentSelected > 0 && (
                           <div className="flex items-center justify-between pt-1 border-t border-zinc-800/60 text-[11px] text-zinc-400">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={isRestock}
-                                onChange={(e) => {
-                                  setReturnItemsState((prev) => ({
-                                    ...prev,
-                                    [item.productId]: {
-                                      ...prev[item.productId],
-                                      restock: e.target.checked,
-                                    },
-                                  }));
-                                }}
-                                className="rounded bg-zinc-950 border-zinc-700 text-zinc-300 focus:ring-0"
-                              />
-                              <span>Restock back to inventory</span>
-                            </label>
+                            {item.lineType === "service" ? (
+                              <span className="text-orange-300/90">
+                                Service refund — inventory stock is not modified
+                              </span>
+                            ) : (
+                              <label className="flex items-center gap-2 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={isRestock}
+                                  onChange={(e) => {
+                                    setReturnItemsState((prev) => ({
+                                      ...prev,
+                                      [item.productId]: {
+                                        ...prev[item.productId],
+                                        restock: e.target.checked,
+                                      },
+                                    }));
+                                  }}
+                                  className="rounded bg-zinc-950 border-zinc-700 text-zinc-300 focus:ring-0"
+                                />
+                                <span>Restock back to inventory</span>
+                              </label>
+                            )}
                             <span className="font-mono text-zinc-300">
                               Refund: {fmt((item.subtotal / item.quantity) * currentSelected)}
                             </span>

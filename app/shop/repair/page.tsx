@@ -205,17 +205,13 @@ const POPULAR_MODELS: Record<string, string[]> = {
   "Sony PlayStation 5": ["PS5 Digital Edition", "PS5 Disc Edition", "PS5 Slim"],
 };
 
-const DEFAULT_PROBLEMS = [
-  { id: "screen", name: "Screen / Display Replacement", icon: "Monitor", basePriceLKR: 18500, timeEst: "1 - 2 Hours" },
-  { id: "battery", name: "Battery Replacement & Calibration", icon: "Battery", basePriceLKR: 7500, timeEst: "45 Mins" },
-  { id: "charging", name: "Charging Port Repair / Replacement", icon: "Zap", basePriceLKR: 4500, timeEst: "1 Hour" },
-  { id: "water", name: "Liquid Damage Ultrasonic Cleaning", icon: "Droplet", basePriceLKR: 5500, timeEst: "24 Hours" },
-  { id: "camera", name: "Camera Lens / Sensor Repair", icon: "Camera", basePriceLKR: 8500, timeEst: "2 Hours" },
-  { id: "backglass", name: "Back Glass Laser Removal & Fix", icon: "Layers", basePriceLKR: 9500, timeEst: "3 Hours" },
-  { id: "audio", name: "Earpiece / Speaker / Mic Clean & Fix", icon: "Volume2", basePriceLKR: 4000, timeEst: "1 Hour" },
-  { id: "board", name: "Motherboard / Logic Board IC Repair", icon: "Cpu", basePriceLKR: 16500, timeEst: "2 - 3 Days" },
-  { id: "diag", name: "Comprehensive Diagnostic Inspection", icon: "Wrench", basePriceLKR: 2000, timeEst: "30 Mins" },
-];
+const DEFAULT_PROBLEMS: {
+  id: string;
+  name: string;
+  icon: string;
+  basePriceLKR: number;
+  timeEst: string;
+}[] = [];
 
 const DEFAULT_PART_TIERS = [
   { id: "oem", name: "Genuine OEM (100% Original)", multiplier: 1.0, badge: "Best Quality", warranty: "90 Days Warranty" },

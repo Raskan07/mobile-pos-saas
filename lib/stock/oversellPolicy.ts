@@ -89,6 +89,13 @@ export function getStockLineKey(productId: string, variantId?: string | null): s
 }
 
 /**
+ * Available sellable stock = physical stockQuantity minus units reserved by active repair jobs.
+ */
+export function getSellableStock(stockQuantity?: number, reservedQuantity?: number): number {
+  return Number(stockQuantity ?? 0) - Math.max(0, Number(reservedQuantity ?? 0));
+}
+
+/**
  * UI helper: returns true when a single stock count should be treated as Out of Stock.
  * When `allowNegativeStock` is true, items are never blocked as out of stock.
  */

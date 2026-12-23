@@ -367,14 +367,18 @@ export async function processSaleReturn(
 
     totalReturnAmount += lineRefund;
 
+    const isServiceLine = originalLineItem.lineType === "service";
+    const hasLinkedPart = Boolean(originalLineItem.linkedRepairPartId);
+
     sanitizedReturnItems.push({
+      lineType: isServiceLine ? "service" : "product",
       productId: retItem.productId,
       name: originalLineItem.name,
       sku: originalLineItem.sku,
       quantity: retItem.quantity,
       unitPrice: effectiveUnitPrice,
       refundAmount: lineRefund,
-      restock: Boolean(retItem.restock),
+      restock: isServiceLine && !hasLinkedPart ? false : Boolean(retItem.restock),
       condition: retItem.condition || "good",
     });
   }
@@ -457,15 +461,96 @@ export async function processSaleReturn(
     console.warn("[SalesService] Nested sale return mirror notice:", err);
   }
 
-  // 6. Restock products in inventory if restock flag is true
+  // 6. Restock product lines (and service lines linked to Repair Parts Stock) if restock flag is true
   for (const item of sanitizedReturnItems) {
-    if (item.restock && item.productId && !item.productId.startsWith("prod_adhoc_")) {
+    const origLine = originalSale.items.find(
+      (it) => it.productId === item.productId || it.sku === item.sku
+    );
+    if (item.restock && item.lineType === "service" && origLine?.linkedRepairPartId) {
+      const partId = origLine.linkedRepairPartId;
+      const partRestoreQty =
+        item.quantity * Math.max(1, Math.floor(Number(origLine.linkedRepairPartQty) || 1));
       try {
-        const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
-        await updateDoc(prodRef, {
-          stockQuantity: increment(item.quantity),
+        const rpRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", partId);
+        await updateDoc(rpRef, {
+          stockQuantity: increment(partRestoreQty),
+          inStockQty: increment(partRestoreQty),
           updatedAt: now,
         });
+        const txId = `stk_ret_${now}_${Math.random().toString(36).substring(2, 7)}`;
+        const txDocRef = doc(db, SHOPS_COLLECTION, normShopId, "stock_transactions", txId);
+        await setDoc(txDocRef, {
+          id: txId,
+          shopId: normShopId,
+          branchId: originalSale.branchId || "main",
+          productId: partId,
+          productName: origLine.linkedRepairPartName || item.name,
+          sku: origLine.linkedRepairPartSku || item.sku || "",
+          type: "RETURN",
+          quantityDelta: partRestoreQty,
+          previousStock: 0,
+          newStock: 0,
+          reason: `Service Part Restocked on Return (${originalSale.invoiceNumber}): ${input.reason}`,
+          referenceNumber: originalSale.invoiceNumber,
+          unitSellingPrice: item.unitPrice,
+          totalValueChange: item.refundAmount,
+          notes: `Refund: LKR ${item.refundAmount} (${input.refundMethod.toUpperCase()}) | Return ID: ${returnId}`,
+          performedBy: {
+            userId: input.operator.userId,
+            username: input.operator.username,
+            role: input.operator.role,
+            displayName: input.operator.displayName || input.operator.username,
+          },
+          createdAt: now,
+        });
+      } catch (restockErr) {
+        console.warn(`[SalesService] Failed to restock linked repair part ${partId}:`, restockErr);
+      }
+      continue;
+    }
+
+    if (
+      item.restock &&
+      item.lineType !== "service" &&
+      item.productId &&
+      !item.productId.startsWith("prod_adhoc_")
+    ) {
+      try {
+        if (item.productId.startsWith("rpart_")) {
+          const rpRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", item.productId);
+          await updateDoc(rpRef, {
+            stockQuantity: increment(item.quantity),
+            inStockQty: increment(item.quantity),
+            updatedAt: now,
+          });
+        } else {
+          const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
+          await updateDoc(prodRef, {
+            stockQuantity: increment(item.quantity),
+            updatedAt: now,
+          });
+        }
+
+        // Mirror restock to branch-scoped product document when present
+        if (originalSale.branchId && originalSale.branchId !== "ALL") {
+          try {
+            const branchProdRef = doc(
+              db,
+              SHOPS_COLLECTION,
+              normShopId,
+              "branches",
+              originalSale.branchId,
+              "products",
+              item.productId
+            );
+            await updateDoc(branchProdRef, {
+              stockQuantity: increment(item.quantity),
+              updatedAt: now,
+            });
+          } catch {
+            // Optional mirror
+          }
+        }
 
         // Write to stock_transactions for audit trail
         try {
@@ -607,14 +692,17 @@ export async function processSaleExchange(
 
     returnedTotal += lineRefund;
 
+    const isServiceLine = originalLineItem.lineType === "service";
+
     sanitizedReturnItems.push({
+      lineType: isServiceLine ? "service" : "product",
       productId: retItem.productId,
       name: originalLineItem.name,
       sku: originalLineItem.sku || "",
       quantity: retItem.quantity,
       unitPrice: originalLineItem.unitPrice,
       refundAmount: lineRefund,
-      restock: Boolean(retItem.restock),
+      restock: isServiceLine ? false : Boolean(retItem.restock),
       condition: retItem.condition || "good",
     });
   }
@@ -784,15 +872,29 @@ export async function processSaleExchange(
     console.warn("[SalesService] Nested exchange sale mirror notice:", nestedErr);
   }
 
-  // 8. Restock returned items
+  // 8. Restock returned product items (service lines never touch stock)
   for (const item of sanitizedReturnItems) {
-    if (item.restock && item.productId && !item.productId.startsWith("prod_adhoc_")) {
+    if (
+      item.restock &&
+      item.lineType !== "service" &&
+      item.productId &&
+      !item.productId.startsWith("prod_adhoc_")
+    ) {
       try {
-        const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
-        await updateDoc(prodRef, {
-          stockQuantity: increment(item.quantity),
-          updatedAt: now,
-        });
+        if (item.productId.startsWith("rpart_")) {
+          const rpRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", item.productId);
+          await updateDoc(rpRef, {
+            stockQuantity: increment(item.quantity),
+            inStockQty: increment(item.quantity),
+            updatedAt: now,
+          });
+        } else {
+          const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
+          await updateDoc(prodRef, {
+            stockQuantity: increment(item.quantity),
+            updatedAt: now,
+          });
+        }
 
         const txId = `stk_exc_in_${now}_${Math.random().toString(36).substring(2, 7)}`;
         const txDocRef = doc(db, SHOPS_COLLECTION, normShopId, "stock_transactions", txId);
@@ -931,16 +1033,66 @@ export async function voidSaleRecord(
     updatedAt: now,
   });
 
-  // Restock inventory
+  // Restock inventory for product lines and service lines linked to Repair Parts Stock
   if (restock) {
     for (const item of sale.items) {
-      if (item.productId && !item.productId.startsWith("prod_adhoc_")) {
+      if (item.lineType === "service" && item.linkedRepairPartId) {
+        const partId = item.linkedRepairPartId;
+        const partRestoreQty =
+          item.quantity * Math.max(1, Math.floor(Number(item.linkedRepairPartQty) || 1));
         try {
-          const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
-          await updateDoc(prodRef, {
-            stockQuantity: increment(item.quantity),
+          const rpRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", partId);
+          await updateDoc(rpRef, {
+            stockQuantity: increment(partRestoreQty),
+            inStockQty: increment(partRestoreQty),
             updatedAt: now,
           });
+          const txId = `stk_void_${now}_${Math.random().toString(36).substring(2, 7)}`;
+          const txDocRef = doc(db, SHOPS_COLLECTION, normShopId, "stock_transactions", txId);
+          await setDoc(txDocRef, {
+            id: txId,
+            shopId: normShopId,
+            branchId: sale.branchId || "main",
+            productId: partId,
+            productName: item.linkedRepairPartName || item.name,
+            sku: item.linkedRepairPartSku || item.sku || "",
+            type: "VOID",
+            quantityDelta: partRestoreQty,
+            previousStock: 0,
+            newStock: 0,
+            reason: `Service Part Restocked on Void: ${sale.invoiceNumber} (${voidReason})`,
+            referenceNumber: sale.invoiceNumber,
+            unitSellingPrice: item.unitPrice,
+            totalValueChange: item.quantity * item.unitPrice,
+            performedBy: operator,
+            createdAt: now,
+          });
+        } catch (err) {
+          console.warn(`[SalesService] Failed to restock linked repair part ${partId} on void:`, err);
+        }
+        continue;
+      }
+
+      if (
+        item.lineType !== "service" &&
+        item.productId &&
+        !item.productId.startsWith("prod_adhoc_")
+      ) {
+        try {
+          if (item.productId.startsWith("rpart_")) {
+            const rpRef = doc(db, SHOPS_COLLECTION, normShopId, "repair_parts", item.productId);
+            await updateDoc(rpRef, {
+              stockQuantity: increment(item.quantity),
+              inStockQty: increment(item.quantity),
+              updatedAt: now,
+            });
+          } else {
+            const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
+            await updateDoc(prodRef, {
+              stockQuantity: increment(item.quantity),
+              updatedAt: now,
+            });
+          }
 
           // Log stock transaction
           const txId = `stk_void_${now}_${Math.random().toString(36).substring(2, 7)}`;
@@ -999,10 +1151,14 @@ export async function deleteSaleRecord(
 
   const now = Date.now();
 
-  // Restore inventory if requested
+  // Restore inventory for product lines if requested (service lines never touch stock)
   if (options?.restoreStock) {
     for (const item of sale.items) {
-      if (item.productId && !item.productId.startsWith("prod_adhoc_")) {
+      if (
+        item.lineType !== "service" &&
+        item.productId &&
+        !item.productId.startsWith("prod_adhoc_")
+      ) {
         try {
           const prodRef = doc(db, SHOPS_COLLECTION, normShopId, "products", item.productId);
           await updateDoc(prodRef, {

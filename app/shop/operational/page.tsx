@@ -261,6 +261,7 @@ export default function OperationalDailySalesSummaryPage() {
     let grossSales = 0;
     let totalDiscounts = 0;
     let totalRefunds = 0;
+    let totalCogs = 0;
 
     const paymentMap = new Map<
       string,
@@ -299,6 +300,13 @@ export default function OperationalDailySalesSummaryPage() {
       grossSales += saleGross;
       totalDiscounts += effectiveDiscount;
       totalRefunds += saleRefund;
+      if (sale.status !== "refunded" && Array.isArray(sale.items)) {
+        for (const it of sale.items) {
+          const qty = Math.max(0, Number(it.quantity) || 1);
+          const unitCost = Math.max(0, Number(it.costPrice) || 0);
+          totalCogs += unitCost * qty;
+        }
+      }
 
       const netSaleAmount = Math.max(0, billedTotal - saleRefund);
 
@@ -339,6 +347,7 @@ export default function OperationalDailySalesSummaryPage() {
     }
 
     const netSales = Math.max(0, grossSales - totalDiscounts - totalRefunds);
+    const estGrossProfit = netSales - totalCogs;
 
     const paymentBreakdown = Array.from(paymentMap.values()).filter(
       (p) =>
@@ -353,6 +362,8 @@ export default function OperationalDailySalesSummaryPage() {
       totalDiscounts,
       totalRefunds,
       netSales,
+      totalCogs,
+      estGrossProfit,
       paymentBreakdown,
     };
   }, [periodSales]);
@@ -725,6 +736,18 @@ export default function OperationalDailySalesSummaryPage() {
                       <span>NET SALES:</span>
                       <span>{currency} {fmtAmount(summaryStats.netSales)}</span>
                     </div>
+                    {summaryStats.totalCogs > 0 && (
+                      <div className="border-t border-dotted border-zinc-400 mt-1.5 pt-1.5 space-y-0.5 text-[10.5px]">
+                        <div className="flex justify-between">
+                          <span>Parts &amp; Product COGS:</span>
+                          <span>{currency} {fmtAmount(summaryStats.totalCogs)}</span>
+                        </div>
+                        <div className="flex justify-between font-bold">
+                          <span>EST. GROSS PROFIT:</span>
+                          <span>{currency} {fmtAmount(summaryStats.estGrossProfit)}</span>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* 4. PAYMENT METHOD BREAKDOWN SECTION */}

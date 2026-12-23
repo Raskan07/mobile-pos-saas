@@ -586,17 +586,27 @@ export default function ShopSalesAnalyticsPage() {
             icon={Wallet}
             value={`${currencySymbol} ${kpis.netRevenue.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
             subtitle={
-              <span>
-                Gross: <span className="text-zinc-200">{currencySymbol} {kpis.grossSales.toFixed(2)}</span>
-                {kpis.totalRefunds > 0 && (
-                  <span className="text-rose-400 ml-1.5 font-mono">
-                    (-{currencySymbol} {kpis.totalRefunds.toFixed(2)})
+              <span className="flex flex-col gap-0.5">
+                <span>
+                  Gross: <span className="text-zinc-200">{currencySymbol} {kpis.grossSales.toFixed(2)}</span>
+                  {kpis.totalRefunds > 0 && (
+                    <span className="text-rose-400 ml-1.5 font-mono">
+                      (-{currencySymbol} {kpis.totalRefunds.toFixed(2)})
+                    </span>
+                  )}
+                </span>
+                {kpis.totalCogs > 0 && (
+                  <span className="text-[10px] text-zinc-400 font-mono">
+                    COGS: {currencySymbol} {kpis.totalCogs.toLocaleString("en-US", { maximumFractionDigits: 0 })} • Gross Profit:{" "}
+                    <span className={kpis.grossProfit >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                      {currencySymbol} {kpis.grossProfit.toLocaleString("en-US", { maximumFractionDigits: 0 })}
+                    </span>
                   </span>
                 )}
               </span>
             }
             badge={{
-              text: "Gross − Refunds",
+              text: kpis.totalCogs > 0 ? `${kpis.grossMarginPct.toFixed(1)}% Margin` : "Gross − Refunds",
               variant: "positive",
             }}
           />

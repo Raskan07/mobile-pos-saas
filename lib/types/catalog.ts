@@ -79,6 +79,8 @@ export interface ProductVariant {
   sellingPrice: number;
   costPrice: number;
   stockQuantity: number;
+  /** Units reserved by active repair jobs for this variant */
+  reservedQuantity?: number;
 }
 
 export interface ProductItem {
@@ -105,6 +107,8 @@ export interface ProductItem {
   hasVariants?: boolean;
   variants?: ProductVariant[];
   stockQuantity?: number;
+  /** Units currently reserved for in-progress repair jobs (available = stockQuantity - reservedQuantity) */
+  reservedQuantity?: number;
   minStockLevel?: number;
   status?: "active" | "inactive";
   createdBy: AuditUser;
@@ -153,6 +157,8 @@ export interface CreateProductInput {
   hasVariants?: boolean;
   variants?: ProductVariant[];
   stockQuantity?: number;
+  /** Units currently reserved for in-progress repair jobs (available = stockQuantity - reservedQuantity) */
+  reservedQuantity?: number;
   minStockLevel?: number;
   status?: "active" | "inactive";
 }
