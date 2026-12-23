@@ -223,7 +223,7 @@ export function AssignUserModal({
                 Assign User to Shop
               </h2>
               <p className="text-xs text-zinc-400">
-                Create Firebase Auth account bound strictly to one Shop ID
+                Create staff account bound strictly to one Shop ID
               </p>
             </div>
           </div>
@@ -254,7 +254,7 @@ export function AssignUserModal({
 
             <div className="p-4 rounded-xl bg-black/40 border border-white/[0.08] space-y-2 text-xs">
               <div className="flex justify-between py-1 border-b border-white/[0.04]">
-                <span className="text-zinc-500">Firebase UID</span>
+                <span className="text-zinc-500">User ID</span>
                 <span className="text-zinc-300 font-mono text-[11px] truncate max-w-[200px]">
                   {createdUser.uid}
                 </span>

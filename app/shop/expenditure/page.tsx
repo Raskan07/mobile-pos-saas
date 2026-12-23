@@ -2480,7 +2480,7 @@ export default function ShopExpenditurePage() {
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
                       <Plus className="w-3.5 h-3.5" />
-                      <span>Other Expense Name (Stored in Firestore) *</span>
+                      <span>Other Expense Name *</span>
                     </label>
                     <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
                       <input

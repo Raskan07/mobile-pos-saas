@@ -38,6 +38,10 @@ import { resolveSaleItemUnitCost, splitSaleRevenueAndCogs } from "../repair/repa
 import { InstallmentPlanRecord } from "../types/installment";
 import { fetchInstallmentPlans } from "./installmentService";
 import {
+  normalizeStatementSettings,
+  type ShopStatementSettings,
+} from "../types/statementSettings";
+import {
   DateRangePreset,
   ReportDateFilter,
   MasterAccountingReportsData,
@@ -502,8 +506,10 @@ export function generateMasterAccountingReport(
     repairParts?: CustomRepairPart[];
     services?: ServiceCatalogueItem[];
     installments?: InstallmentPlanRecord[];
+    statementSettings?: ShopStatementSettings | null;
   }
 ): MasterAccountingReportsData {
+  const effectiveStatementSettings = normalizeStatementSettings(shopId, data.statementSettings);
   const { startStartTime: startTimeMs, endTimeMs } = {
     startStartTime: dateFilter.startTimeMs,
     endTimeMs: dateFilter.endTimeMs,
@@ -983,6 +989,8 @@ export function generateMasterAccountingReport(
   let totalSkus = 0;
   let totalUnits = 0;
   let totalCostValue = 0;
+  let positiveStockCostValue = 0;
+  let positiveStockUnits = 0;
   let totalRetailValue = 0;
   let lowStockItemsCount = 0;
   let outOfStockItemsCount = 0;
@@ -990,8 +998,9 @@ export function generateMasterAccountingReport(
   const inventoryRows = (data.products || []).map((p) => {
     totalSkus++;
     const qty = typeof p.stockQuantity === "number" ? p.stockQuantity : 0;
-    const unitCost = typeof p.costPrice === "number" ? p.costPrice : 0;
-    const unitPrice = typeof p.sellingPrice === "number" ? p.sellingPrice : 0;
+    const positiveQty = Math.max(0, qty);
+    const unitCost = typeof p.costPrice === "number" ? Math.max(0, p.costPrice) : 0;
+    const unitPrice = typeof p.sellingPrice === "number" ? Math.max(0, p.sellingPrice) : 0;
     const costVal = qty * unitCost;
     const retailVal = qty * unitPrice;
     const potentialProfit = retailVal - costVal;
@@ -999,6 +1008,8 @@ export function generateMasterAccountingReport(
 
     totalUnits += qty;
     totalCostValue += costVal;
+    positiveStockUnits += positiveQty;
+    positiveStockCostValue += positiveQty * unitCost;
     totalRetailValue += retailVal;
 
     let health: "HEALTHY" | "LOW" | "OUT_OF_STOCK" = "HEALTHY";
@@ -1029,9 +1040,11 @@ export function generateMasterAccountingReport(
   // Also include stored workshop spare parts in inventory valuation
   (data.repairParts || []).forEach((rp) => {
     totalSkus++;
-    const qty = typeof rp.inStockQty === "number" ? rp.inStockQty : 0;
-    const unitCost = typeof rp.costPriceLKR === "number" ? rp.costPriceLKR : 0;
-    const unitPrice = typeof rp.sellingPriceLKR === "number" ? rp.sellingPriceLKR : 0;
+    const rawRp = rp as CustomRepairPart & { stockQuantity?: number; costPrice?: number; sellingPrice?: number };
+    const qty = typeof rawRp.stockQuantity === "number" ? rawRp.stockQuantity : typeof rp.inStockQty === "number" ? rp.inStockQty : 0;
+    const positiveQty = Math.max(0, qty);
+    const unitCost = typeof rawRp.costPrice === "number" && rawRp.costPrice > 0 ? rawRp.costPrice : typeof rp.costPriceLKR === "number" ? Math.max(0, rp.costPriceLKR) : 0;
+    const unitPrice = typeof rawRp.sellingPrice === "number" && rawRp.sellingPrice > 0 ? rawRp.sellingPrice : typeof rp.sellingPriceLKR === "number" ? Math.max(0, rp.sellingPriceLKR) : 0;
     const costVal = qty * unitCost;
     const retailVal = qty * unitPrice;
     const potentialProfit = retailVal - costVal;
@@ -1039,6 +1052,8 @@ export function generateMasterAccountingReport(
 
     totalUnits += qty;
     totalCostValue += costVal;
+    positiveStockUnits += positiveQty;
+    positiveStockCostValue += positiveQty * unitCost;
     totalRetailValue += retailVal;
 
     let health: "HEALTHY" | "LOW" | "OUT_OF_STOCK" = "HEALTHY";
@@ -1463,7 +1478,8 @@ export function generateMasterAccountingReport(
     .filter((e) => (e.paymentMethod || "").toLowerCase() === "cash")
     .reduce((s, e) => s + (e.amountPaid || e.amount || 0), 0);
   const cashPayouts = liveCashExpenses;
-  const expectedCashInTill = Math.max(0, cashSalesTotal - totalReturnsAndRefunds - cashPayouts);
+  const openingCashFloat = Math.max(0, Number(effectiveStatementSettings.openingCashBalance) || 0);
+  const expectedCashInTill = Math.max(0, openingCashFloat + cashSalesTotal - totalReturnsAndRefunds - cashPayouts);
   const actualCashInTill = expectedCashInTill;
   const cashVariance = 0;
 
@@ -1875,115 +1891,200 @@ export function generateMasterAccountingReport(
     postJournal("PERIOD", "2020", "1050", periodSstOffset);
   }
 
-  // ── 3. RECONCILE CATALOG INVENTORY, SUB-LEDGER RECEIVABLES & WORKING CAPITAL ──
-  // A. Reconcile Physical Catalog & Spare Parts Inventory Valuation (1040) with Owner's Seed Equity (3005)
-  const targetInventoryAsset = r2(totalCostValue);
-  const currentInvNetDr = getClosingNetDr("1040");
-  const invDiff = r2(targetInventoryAsset - currentInvNetDr);
-  if (invDiff > 0) {
-    postJournal("OPEN", "1040", "3005", invDiff);
-  } else if (invDiff < 0) {
-    postJournal("OPEN", "3010", "1040", Math.abs(invDiff));
-  }
+  // ── 3. STOCK-BASED BALANCE SHEET & ZERO-DEFAULT OWNER CAPITAL LEDGER ENGINE ──
+  // Calculates Balance Sheet Current Assets strictly from real shop stock value by default,
+  // keeps Owner's Capital strictly at configured value (0 by default), and incorporates
+  // owner-configured Liabilities, Opening Cash/Bank, and Fixed Assets from Settings.
+  const liveShopStockAsset = r2(Math.max(0, positiveStockCostValue));
+  const configuredOwnersCapital = r2(Math.max(0, effectiveStatementSettings.ownersCapital || 0));
+  const configuredBusinessLiabilities = r2(Math.max(0, effectiveStatementSettings.totalLiabilities || 0));
+  const configuredOpeningAP = r2(Math.max(0, effectiveStatementSettings.openingAccountsPayable || 0));
+  const configuredOpeningCash = r2(Math.max(0, effectiveStatementSettings.openingCashBalance || 0));
+  const configuredOpeningBank = r2(Math.max(0, effectiveStatementSettings.openingBankBalance || 0));
+  const configuredFixedAssets = r2(Math.max(0, effectiveStatementSettings.fixedAssetsValue || 0));
 
-  // B. Reconcile Installment Contracts Receivable (1035) with Active Installment Sub-Ledger
-  const targetInstallmentAR = r2(arInstallmentReceivables);
-  const currentInstArNetDr = getClosingNetDr("1035");
-  const instArDiff = r2(targetInstallmentAR - currentInstArNetDr);
-  if (instArDiff > 0) {
-    postJournal("OPEN", "1035", "3005", instArDiff);
-  } else if (instArDiff < 0) {
-    postJournal("OPEN", "3010", "1035", Math.abs(instArDiff));
-  }
+  const includeLiquidCash =
+    Boolean(effectiveStatementSettings.includeLiquidCashInCurrentAssets) ||
+    configuredOpeningCash > 0 ||
+    configuredOpeningBank > 0;
+  const includeReceivables = Boolean(effectiveStatementSettings.includeReceivablesInCurrentAssets);
 
-  // C. Reconcile Trade & Repair Accounts Receivable (1030) with Customer Credit & Repair Sub-Ledger
-  const targetTradeAndRepairAR = r2(arCustomerCreditReceivables + arRepairReceivables);
-  const currentTradeArNetDr = getClosingNetDr("1030");
-  const tradeArDiff = r2(targetTradeAndRepairAR - currentTradeArNetDr);
-  if (tradeArDiff > 0) {
-    postJournal("OPEN", "1030", "3005", tradeArDiff);
-  } else if (tradeArDiff < 0) {
-    postJournal("OPEN", "3010", "1030", Math.abs(tradeArDiff));
-  }
+  const periodNetCashFlow = r2(getClosingNetDr("1010"));
+  const periodNetBankFlow = r2(getClosingNetDr("1020"));
+  const cashInTill = includeLiquidCash
+    ? r2(Math.max(0, configuredOpeningCash + periodNetCashFlow))
+    : 0;
+  const bankAccountsBalance = includeLiquidCash
+    ? r2(Math.max(0, configuredOpeningBank + periodNetBankFlow))
+    : 0;
+  const tradeAndRepairARAsset = includeReceivables
+    ? r2(Math.max(0, arCustomerCreditReceivables + arRepairReceivables))
+    : 0;
+  const installmentARAsset = includeReceivables
+    ? r2(Math.max(0, arInstallmentReceivables))
+    : 0;
+  const inventoryAsset = liveShopStockAsset;
+  const sstInputClaimableAsset =
+    includeReceivables && netSSTPayable < 0 ? r2(Math.abs(netSSTPayable)) : 0;
+  const capitalEquipmentAsset = r2(
+    Math.max(0, configuredFixedAssets + Math.max(0, getClosingNetDr("1510")))
+  );
 
-  // D. Ensure Opening Cash (1010) and Opening Bank (1020) are backed by Owner Working Capital (3005) if prior outflows > prior inflows
-  const openCashNet = getOpenNetDr("1010");
-  if (openCashNet < 0) {
-    postJournal("OPEN", "1010", "3005", Math.abs(openCashNet));
-  }
-  const openBankNet = getOpenNetDr("1020");
-  if (openBankNet < 0) {
-    postJournal("OPEN", "1020", "3005", Math.abs(openBankNet));
-  }
-
-  // E. Ensure Closing Cash (1010) and Closing Bank (1020) reflect Owner Working Capital Contributions if period disbursements > available liquid float
-  let periodOwnerCapitalInjected = 0;
-  const closingCashBeforeSeed = getClosingNetDr("1010");
-  if (closingCashBeforeSeed < 0) {
-    const neededCash = r2(Math.abs(closingCashBeforeSeed));
-    postJournal("PERIOD", "1010", "3005", neededCash);
-    periodOwnerCapitalInjected = r2(periodOwnerCapitalInjected + neededCash);
-  }
-  const closingBankBeforeSeed = getClosingNetDr("1020");
-  if (closingBankBeforeSeed < 0) {
-    const neededBank = r2(Math.abs(closingBankBeforeSeed));
-    postJournal("PERIOD", "1020", "3005", neededBank);
-    periodOwnerCapitalInjected = r2(periodOwnerCapitalInjected + neededBank);
-  }
-
-  // ── 4. BUILD BALANCE SHEET (AS OF endTimeMs) STRICTLY FROM REAL FIRESTORE BALANCES ──
-  const cashInTill = Math.max(0, getClosingNetDr("1010"));
-  const bankAccountsBalance = Math.max(0, getClosingNetDr("1020"));
-  const tradeAndRepairARAsset = Math.max(0, getClosingNetDr("1030"));
-  const installmentARAsset = Math.max(0, getClosingNetDr("1035"));
-  const inventoryAsset = Math.max(0, getClosingNetDr("1040"));
-  const sstInputClaimableAsset = Math.max(0, getClosingNetDr("1050"));
-  const capitalEquipmentAsset = Math.max(0, getClosingNetDr("1510"));
-
+  // ── 4. BUILD BALANCE SHEET (AS OF endTimeMs) ──
   const currentAssets: BalanceSheetData["currentAssets"] = [
-    { accountCode: "1010", name: "Cash on Hand (POS Drawer & Till Float)", amount: cashInTill, notes: "Live Firestore cash sales less cash payouts" },
-    { accountCode: "1020", name: "Bank Operating Accounts (Card, QR & Wire)", amount: bankAccountsBalance, notes: "Live Firestore digital & bank settlements" },
-    { accountCode: "1030", name: "Accounts Receivable (Customer & Repair Debtors)", amount: tradeAndRepairARAsset, notes: "Customer credit & unpaid repair balances" },
-    { accountCode: "1035", name: "Installment Contracts Receivable", amount: installmentARAsset, notes: "Active customer installment plans" },
-    { accountCode: "1040", name: "Merchandise & Spare Parts Inventory (at Cost)", amount: inventoryAsset, notes: `${totalSkus} active SKUs (${totalUnits} units)` },
-    { accountCode: "1050", name: "SST Input Tax Claimable (Tax Credit)", amount: sstInputClaimableAsset, notes: "Purchase input tax credit" },
-  ].filter((item) => item.amount !== 0);
+    {
+      accountCode: "1040",
+      name: "Merchandise & Spare Parts Stock (at Cost)",
+      amount: inventoryAsset,
+      notes: `${totalSkus} SKUs (${positiveStockUnits.toLocaleString()} units in shop stock)`,
+    },
+    ...(cashInTill > 0
+      ? [
+          {
+            accountCode: "1010",
+            name: "Cash on Hand (POS Drawer & Till Float)",
+            amount: cashInTill,
+            notes: "Opening till float + cash sales less cash payouts",
+          },
+        ]
+      : []),
+    ...(bankAccountsBalance > 0
+      ? [
+          {
+            accountCode: "1020",
+            name: "Bank Operating Accounts (Card, QR & Wire)",
+            amount: bankAccountsBalance,
+            notes: "Opening bank + digital & bank settlements",
+          },
+        ]
+      : []),
+    ...(tradeAndRepairARAsset > 0
+      ? [
+          {
+            accountCode: "1030",
+            name: "Accounts Receivable (Customer & Repair Debtors)",
+            amount: tradeAndRepairARAsset,
+            notes: "Customer credit & unpaid repair balances",
+          },
+        ]
+      : []),
+    ...(installmentARAsset > 0
+      ? [
+          {
+            accountCode: "1035",
+            name: "Installment Contracts Receivable",
+            amount: installmentARAsset,
+            notes: "Active customer installment plans",
+          },
+        ]
+      : []),
+    ...(sstInputClaimableAsset > 0
+      ? [
+          {
+            accountCode: "1050",
+            name: "SST Input Tax Claimable (Tax Credit)",
+            amount: sstInputClaimableAsset,
+            notes: "Purchase input tax credit",
+          },
+        ]
+      : []),
+  ];
 
   const totalCurrentAssets = r2(currentAssets.reduce((s, it) => s + it.amount, 0));
 
   const nonCurrentAssets: BalanceSheetData["nonCurrentAssets"] = [
-    { accountCode: "1510", name: "Store Equipment, Fixtures & Capital Assets", amount: capitalEquipmentAsset, notes: "Recorded capital asset vouchers" },
+    {
+      accountCode: "1510",
+      name: "Store Equipment, Fixtures & Capital Assets",
+      amount: capitalEquipmentAsset,
+      notes: "Configured store equipment & capital asset vouchers",
+    },
   ].filter((item) => item.amount !== 0);
 
   const totalNonCurrentAssets = r2(nonCurrentAssets.reduce((s, it) => s + it.amount, 0));
   const totalAssets = r2(totalCurrentAssets + totalNonCurrentAssets);
 
-  // Liabilities (Normal Credit -> -getClosingNetDr)
-  const accountsPayableLiability = Math.max(0, -getClosingNetDr("2010"));
-  const sstPayableLiability = Math.max(0, -getClosingNetDr("2020"));
-  const accruedLiabilities = Math.max(0, -getClosingNetDr("2030"));
+  // Liabilities
+  const accountsPayableLiability = r2(
+    Math.max(0, totalOutstandingPayable) + configuredOpeningAP
+  );
+  const sstPayableLiability = netSSTPayable > 0 ? r2(netSSTPayable) : 0;
+  const accruedLiabilities = r2(Math.max(0, -getClosingNetDr("2030")));
 
   const currentLiabilities: BalanceSheetData["currentLiabilities"] = [
-    { accountCode: "2010", name: "Accounts Payable (Trade Supplier Creditors)", amount: accountsPayableLiability, notes: "Outstanding supplier PO balances" },
-    { accountCode: "2020", name: "SST / Output Sales Tax Payable", amount: sstPayableLiability, notes: "Net SST tax payable from sales" },
-    { accountCode: "2030", name: "Accrued Operating Expenses & Bills Payable", amount: accruedLiabilities, notes: "Unpaid expense & salary vouchers" },
+    {
+      accountCode: "2010",
+      name: "Accounts Payable (Trade Supplier Creditors)",
+      amount: accountsPayableLiability,
+      notes: "Outstanding supplier POs & opening payables",
+    },
+    {
+      accountCode: "2020",
+      name: "SST / Output Sales Tax Payable",
+      amount: sstPayableLiability,
+      notes: "Net SST tax payable from sales",
+    },
+    {
+      accountCode: "2030",
+      name: "Accrued Operating Expenses & Bills Payable",
+      amount: accruedLiabilities,
+      notes: "Unpaid expense & salary vouchers",
+    },
   ].filter((item) => item.amount !== 0);
 
   const totalCurrentLiabilities = r2(currentLiabilities.reduce((s, it) => s + it.amount, 0));
-  const nonCurrentLiabilities: BalanceSheetData["nonCurrentLiabilities"] = [];
-  const totalNonCurrentLiabilities = 0;
+
+  const nonCurrentLiabilities: BalanceSheetData["nonCurrentLiabilities"] =
+    configuredBusinessLiabilities > 0
+      ? [
+          {
+            accountCode: "2050",
+            name: "Business Liabilities & Loans",
+            amount: configuredBusinessLiabilities,
+            notes: effectiveStatementSettings.liabilitiesNote || "Configured in Settings → Statements & Pro",
+          },
+        ]
+      : [];
+  const totalNonCurrentLiabilities = r2(
+    nonCurrentLiabilities.reduce((s, it) => s + it.amount, 0)
+  );
   const totalLiabilities = r2(totalCurrentLiabilities + totalNonCurrentLiabilities);
 
-  // Owner's Equity
-  const ownersCapitalSeed = r2(-getClosingNetDr("3005"));
-  const priorRetainedEarnings = r2(-getClosingNetDr("3010"));
+  // Owner's Equity (Owner's Capital is strictly 0 by default unless configured in Settings)
+  const ownersCapitalSeed = configuredOwnersCapital;
   const currentPeriodNetEarnings = r2(netProfit);
-  const ownersDrawings = r2(getClosingNetDr("3030")); // Contra-equity (debit)
+  const ownersDrawings = r2(Math.max(0, totalPostedOwnerWithdrawals));
+  const stockAndRetainedEquity = r2(
+    totalAssets - totalLiabilities - ownersCapitalSeed - currentPeriodNetEarnings + ownersDrawings
+  );
 
   const equityItems: BalanceSheetData["equityItems"] = [
-    { accountCode: "3005", name: "Owner's Capital & Opening Inventory Equity", amount: ownersCapitalSeed, notes: "Backed by catalog inventory & working capital" },
-    { accountCode: "3010", name: "Retained Earnings (Prior Periods)", amount: priorRetainedEarnings, notes: "Accumulated prior period earnings" },
-    { accountCode: "3020", name: "Current Period Net Profit / (Loss)", amount: currentPeriodNetEarnings, notes: "Transferred from Income Statement" },
+    {
+      accountCode: "3005",
+      name: "Owner's Capital",
+      amount: ownersCapitalSeed,
+      notes: ownersCapitalSeed === 0 ? "Set to 0 (configurable in Settings → Statements)" : "Configured paid-in owner capital",
+    },
+    ...(stockAndRetainedEquity !== 0
+      ? [
+          {
+            accountCode: "3010",
+            name: "Stock Valuation & Retained Equity",
+            amount: stockAndRetainedEquity,
+            notes: "Net shop stock value & accumulated earnings",
+          },
+        ]
+      : []),
+    ...(currentPeriodNetEarnings !== 0
+      ? [
+          {
+            accountCode: "3020",
+            name: "Current Period Net Profit / (Loss)",
+            amount: currentPeriodNetEarnings,
+            notes: "Transferred from Income Statement",
+          },
+        ]
+      : []),
     ...(ownersDrawings !== 0
       ? [
           {
@@ -1994,7 +2095,7 @@ export function generateMasterAccountingReport(
           },
         ]
       : []),
-  ].filter((item) => item.amount !== 0);
+  ];
 
   const totalEquity = r2(equityItems.reduce((s, it) => s + it.amount, 0));
   const totalLiabilitiesAndEquity = r2(totalLiabilities + totalEquity);
@@ -2019,7 +2120,7 @@ export function generateMasterAccountingReport(
     variance: bsVariance,
   };
 
-  // ── 5. BUILD STATEMENT OF CASH FLOWS (STRICTLY FROM REAL FIRESTORE CASH & BANK FLOWS) ──
+  // ── 5. BUILD STATEMENT OF CASH FLOWS ──
   const retailAndRepairCashReceipts = r2(rPosAndRepairCash + rPosBank);
   const installmentCashReceipts = r2(rInstCash + rInstBank);
   const cashPaidToSuppliers = r2(rPoPaid);
@@ -2043,15 +2144,14 @@ export function generateMasterAccountingReport(
   const netInvestingCashFlow = r2(investingActivities.reduce((s, a) => s + a.amount, 0));
 
   const financingActivities: CashFlowData["financingActivities"] = [
-    { name: "Owner Working Capital Contributions", amount: periodOwnerCapitalInjected },
     { name: "Owner Capital Drawings & Distributions", amount: -totalPostedOwnerWithdrawals },
     { name: "Repayment of Liabilities & Debt Facilities", amount: -totalPostedLiabilityPayments },
   ].filter((a) => a.amount !== 0);
   const netFinancingCashFlow = r2(financingActivities.reduce((s, a) => s + a.amount, 0));
 
-  const beginningCashBalance = r2(Math.max(0, getOpenNetDr("1010")) + Math.max(0, getOpenNetDr("1020")));
+  const beginningCashBalance = r2(configuredOpeningCash + configuredOpeningBank);
   const netChangeInCash = r2(netOperatingCashFlow + netInvestingCashFlow + netFinancingCashFlow);
-  const endingCashBalance = r2(cashInTill + bankAccountsBalance);
+  const endingCashBalance = r2(Math.max(0, beginningCashBalance + netChangeInCash));
 
   const cashFlow: CashFlowData = {
     operatingActivities,
@@ -2065,37 +2165,363 @@ export function generateMasterAccountingReport(
     endingCashBalance,
   };
 
-  // ── 6. BUILD TRIAL BALANCE & GENERAL LEDGER ACTIVITY SCHEDULE (ONLY REAL ACTIVE ACCOUNTS) ──
-  const activeGLAccounts = chartOfAccounts.filter((acct) => {
-    return acct.openDr > 0 || acct.openCr > 0 || acct.periodDr > 0 || acct.periodCr > 0;
-  });
+  // ── 6. BUILD TRIAL BALANCE & GENERAL LEDGER (BASED ON PRODUCT STOCK, ZERO OWNER CAPITAL DEFAULT) ──
+  interface CleanTBRow {
+    code: string;
+    name: string;
+    category: GLAccountCategory;
+    normalBalance: "DEBIT" | "CREDIT";
+    openingBalance: number;
+    periodDebits: number;
+    periodCredits: number;
+    /** Signed net debit balance (>0 = Debit, <0 = Credit) */
+    closingNetDr: number;
+    alwaysShow?: boolean;
+  }
 
-  const trialBalanceRows: TrialBalanceData["rows"] = activeGLAccounts.map((acct) => {
-    const netDr = getClosingNetDr(acct.code);
-    return {
-      code: acct.code,
-      name: acct.name,
-      category: acct.category,
-      debit: netDr > 0 ? netDr : 0,
-      credit: netDr < 0 ? Math.abs(netDr) : 0,
-    };
-  });
+  const tbAccounts: CleanTBRow[] = [
+    {
+      code: "1040",
+      name: "Merchandise & Spare Parts Stock (at Cost)",
+      category: "ASSET",
+      normalBalance: "DEBIT",
+      openingBalance: r2(Math.max(0, inventoryAsset + rProductCogs + rRepairCogs - rPoInvNet)),
+      periodDebits: rPoInvNet,
+      periodCredits: r2(rProductCogs + rRepairCogs),
+      closingNetDr: inventoryAsset,
+      alwaysShow: true,
+    },
+    ...(cashInTill > 0
+      ? [
+          {
+            code: "1010",
+            name: "Cash on Hand (POS Drawer & Till Float)",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: configuredOpeningCash,
+            periodDebits: r2(rPosAndRepairCash + rInstCash),
+            periodCredits: r2(rCashExpPaid + rReturns),
+            closingNetDr: cashInTill,
+          },
+        ]
+      : []),
+    ...(bankAccountsBalance > 0
+      ? [
+          {
+            code: "1020",
+            name: "Bank Operating Accounts (Card, QR & Wire)",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: configuredOpeningBank,
+            periodDebits: r2(rPosBank + rInstBank),
+            periodCredits: r2(rBankExpPaid + rPoPaid),
+            closingNetDr: bankAccountsBalance,
+          },
+        ]
+      : []),
+    ...(tradeAndRepairARAsset > 0
+      ? [
+          {
+            code: "1030",
+            name: "Accounts Receivable (Trade & Repair Debtors)",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: tradeAndRepairARAsset,
+            periodDebits: 0,
+            periodCredits: 0,
+            closingNetDr: tradeAndRepairARAsset,
+          },
+        ]
+      : []),
+    ...(installmentARAsset > 0
+      ? [
+          {
+            code: "1035",
+            name: "Installment Contracts Receivable",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: installmentARAsset,
+            periodDebits: rNewInstallmentNet,
+            periodCredits: r2(rInstCash + rInstBank),
+            closingNetDr: installmentARAsset,
+          },
+        ]
+      : []),
+    ...(sstInputClaimableAsset > 0
+      ? [
+          {
+            code: "1050",
+            name: "SST Input Tax Claimable (Tax Credit)",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: rInputTax,
+            periodCredits: r2(Math.max(0, rInputTax - sstInputClaimableAsset)),
+            closingNetDr: sstInputClaimableAsset,
+          },
+        ]
+      : []),
+    ...(capitalEquipmentAsset > 0
+      ? [
+          {
+            code: "1510",
+            name: "Store Equipment, Fixtures & Capital Assets",
+            category: "ASSET" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: configuredFixedAssets,
+            periodDebits: totalPostedCapitalAssets,
+            periodCredits: 0,
+            closingNetDr: capitalEquipmentAsset,
+          },
+        ]
+      : []),
+    ...(accountsPayableLiability > 0
+      ? [
+          {
+            code: "2010",
+            name: "Accounts Payable (Trade Supplier Creditors)",
+            category: "LIABILITY" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: configuredOpeningAP,
+            periodDebits: rPoPaid,
+            periodCredits: rPoTotal,
+            closingNetDr: -accountsPayableLiability,
+          },
+        ]
+      : []),
+    ...(sstPayableLiability > 0
+      ? [
+          {
+            code: "2020",
+            name: "SST / Output Sales Tax Payable",
+            category: "LIABILITY" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: 0,
+            periodDebits: rInputTax,
+            periodCredits: rOutputTax,
+            closingNetDr: -sstPayableLiability,
+          },
+        ]
+      : []),
+    ...(accruedLiabilities > 0
+      ? [
+          {
+            code: "2030",
+            name: "Accrued Operating Expenses & Bills Payable",
+            category: "LIABILITY" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: 0,
+            periodDebits: totalPaidPeriodExpenseBills,
+            periodCredits: totalAllPeriodExpenseBills,
+            closingNetDr: -accruedLiabilities,
+          },
+        ]
+      : []),
+    ...(configuredBusinessLiabilities > 0
+      ? [
+          {
+            code: "2050",
+            name: "Business Liabilities & Loans",
+            category: "LIABILITY" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: configuredBusinessLiabilities,
+            periodDebits: 0,
+            periodCredits: 0,
+            closingNetDr: -configuredBusinessLiabilities,
+          },
+        ]
+      : []),
+    // Owner's Capital — strictly 0 by default unless configured in Settings
+    {
+      code: "3005",
+      name: "Owner's Capital",
+      category: "EQUITY",
+      normalBalance: "CREDIT",
+      openingBalance: ownersCapitalSeed,
+      periodDebits: 0,
+      periodCredits: 0,
+      closingNetDr: -ownersCapitalSeed,
+      alwaysShow: true,
+    },
+    ...(stockAndRetainedEquity !== 0
+      ? [
+          {
+            code: "3010",
+            name: "Stock Valuation & Retained Equity",
+            category: "EQUITY" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: stockAndRetainedEquity,
+            periodDebits: 0,
+            periodCredits: 0,
+            closingNetDr: -stockAndRetainedEquity,
+          },
+        ]
+      : []),
+    ...(ownersDrawings > 0
+      ? [
+          {
+            code: "3030",
+            name: "Owner's Drawings & Capital Distributions",
+            category: "EQUITY" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: ownersDrawings,
+            periodCredits: 0,
+            closingNetDr: ownersDrawings,
+          },
+        ]
+      : []),
+    ...(rGrossProductSales > 0
+      ? [
+          {
+            code: "4010",
+            name: "Product & Installment Sales Revenue (Gross)",
+            category: "REVENUE" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: 0,
+            periodDebits: 0,
+            periodCredits: rGrossProductSales,
+            closingNetDr: -rGrossProductSales,
+          },
+        ]
+      : []),
+    ...(rGrossRepairSales > 0
+      ? [
+          {
+            code: "4015",
+            name: "Workshop Repair & Service Revenue (Gross)",
+            category: "REVENUE" as GLAccountCategory,
+            normalBalance: "CREDIT" as const,
+            openingBalance: 0,
+            periodDebits: 0,
+            periodCredits: rGrossRepairSales,
+            closingNetDr: -rGrossRepairSales,
+          },
+        ]
+      : []),
+    ...(rReturns > 0
+      ? [
+          {
+            code: "4020",
+            name: "Sales Returns & Refunds Allowed",
+            category: "REVENUE" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: rReturns,
+            periodCredits: 0,
+            closingNetDr: rReturns,
+          },
+        ]
+      : []),
+    ...(rDiscounts > 0
+      ? [
+          {
+            code: "4030",
+            name: "Sales & Repair Discounts Allowed",
+            category: "REVENUE" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: rDiscounts,
+            periodCredits: 0,
+            closingNetDr: rDiscounts,
+          },
+        ]
+      : []),
+    ...(rProductCogs > 0
+      ? [
+          {
+            code: "5010",
+            name: "Cost of Goods Sold — Merchandise (COGS)",
+            category: "EXPENSE" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: rProductCogs,
+            periodCredits: 0,
+            closingNetDr: rProductCogs,
+          },
+        ]
+      : []),
+    ...(rRepairCogs > 0
+      ? [
+          {
+            code: "5020",
+            name: "Cost of Workshop Repair Parts & Components",
+            category: "EXPENSE" as GLAccountCategory,
+            normalBalance: "DEBIT" as const,
+            openingBalance: 0,
+            periodDebits: rRepairCogs,
+            periodCredits: 0,
+            closingNetDr: rRepairCogs,
+          },
+        ]
+      : []),
+    ...operatingExpenses.map((exp) => {
+      let expCode = "6050";
+      let expName = "General & Administrative Operating Expenses";
+      if (exp.category === "Utilities Expenses") {
+        expCode = "6010";
+        expName = "Utilities, Electricity & Internet Expenses";
+      } else if (exp.category === "Salaries Expenses") {
+        expCode = "6020";
+        expName = "Employee Salaries & Wages Expenses";
+      } else if (exp.category === "Rent Expenses") {
+        expCode = "6030";
+        expName = "Store Rent & Leasehold Expenses";
+      } else if (exp.category === "Supplies Expenses") {
+        expCode = "6040";
+        expName = "Store Supplies & Packaging Expenses";
+      }
+      const amt = r2(exp.amount);
+      return {
+        code: expCode,
+        name: expName,
+        category: "EXPENSE" as GLAccountCategory,
+        normalBalance: "DEBIT" as const,
+        openingBalance: 0,
+        periodDebits: amt,
+        periodCredits: 0,
+        closingNetDr: amt,
+      };
+    }),
+  ];
+
+  // Merge any duplicate expense codes (e.g. multiple "Other Expenses" mapped to 6050)
+  const mergedTbMap = new Map<string, CleanTBRow>();
+  for (const row of tbAccounts) {
+    const existing = mergedTbMap.get(row.code);
+    if (existing) {
+      existing.periodDebits = r2(existing.periodDebits + row.periodDebits);
+      existing.periodCredits = r2(existing.periodCredits + row.periodCredits);
+      existing.closingNetDr = r2(existing.closingNetDr + row.closingNetDr);
+    } else {
+      mergedTbMap.set(row.code, { ...row });
+    }
+  }
+  const finalTbAccounts = Array.from(mergedTbMap.values()).filter(
+    (acct) => acct.alwaysShow || acct.closingNetDr !== 0 || acct.periodDebits !== 0 || acct.periodCredits !== 0
+  );
+
+  const trialBalanceRows: TrialBalanceData["rows"] = finalTbAccounts.map((acct) => ({
+    code: acct.code,
+    name: acct.name,
+    category: acct.category,
+    debit: acct.closingNetDr > 0 ? r2(acct.closingNetDr) : 0,
+    credit: acct.closingNetDr < 0 ? r2(Math.abs(acct.closingNetDr)) : 0,
+  }));
 
   const totalDebits = r2(trialBalanceRows.reduce((s, r) => s + r.debit, 0));
   const totalCredits = r2(trialBalanceRows.reduce((s, r) => s + r.credit, 0));
   const tbVariance = r2(Math.abs(totalDebits - totalCredits));
 
-  const glSummaries: TrialBalanceData["glSummaries"] = activeGLAccounts.map((acct) => {
-    const openNetDr = getOpenNetDr(acct.code);
-    const closeNetDr = getClosingNetDr(acct.code);
-    const openingBalance = acct.normalBalance === "DEBIT" ? openNetDr : r2(-openNetDr);
-    const closingBalance = acct.normalBalance === "DEBIT" ? closeNetDr : r2(-closeNetDr);
+  const glSummaries: TrialBalanceData["glSummaries"] = finalTbAccounts.map((acct) => {
+    const closingBalance =
+      acct.normalBalance === "DEBIT" ? r2(acct.closingNetDr) : r2(-acct.closingNetDr);
     return {
       code: acct.code,
       name: acct.name,
-      openingBalance,
-      periodDebits: acct.periodDr,
-      periodCredits: acct.periodCr,
+      openingBalance: r2(acct.openingBalance),
+      periodDebits: r2(acct.periodDebits),
+      periodCredits: r2(acct.periodCredits),
       closingBalance,
       normalBalance: acct.normalBalance,
     };

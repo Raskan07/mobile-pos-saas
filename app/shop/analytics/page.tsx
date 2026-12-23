@@ -573,7 +573,6 @@ export default function ShopSalesAnalyticsPage() {
         {isLoadingSales && (
           <div className="flex items-center justify-center p-6 text-zinc-400 gap-3">
             <IOSSpinner size={20} color="#a1a1aa" />
-            <span className="text-xs font-mono">Syncing real-time store transactions…</span>
           </div>
         )}
 

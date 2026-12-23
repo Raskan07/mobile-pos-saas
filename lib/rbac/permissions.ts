@@ -159,6 +159,22 @@ export const SETTINGS_SUBMENU_REGISTRY: RegisteredSubPermission[] = [
     },
   },
   {
+    id: "settings.statements_settings",
+    subKey: "statements_settings",
+    parentModule: "settings",
+    displayName: "Statements & Pro",
+    description: "Manage financial statements access, unlock Pro Statements, and configure Owner Capital and Liabilities.",
+    viewParam: "statements",
+    iconName: "Scale",
+    defaultAccessByRole: {
+      admin: true,
+      manager: true,
+      partner: false,
+      cashier: false,
+      technician: false,
+    },
+  },
+  {
     id: "settings.profile",
     subKey: "profile",
     parentModule: "settings",

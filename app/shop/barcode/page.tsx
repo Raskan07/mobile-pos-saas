@@ -1239,7 +1239,7 @@ export default function BarcodeCenterPage() {
                 {loadingProducts ? (
                   <div className="flex flex-col items-center justify-center h-56 gap-3">
                     <Loader2 className="w-8 h-8 text-indigo-400 animate-spin" />
-                    <p className="text-xs text-zinc-400">Loading products from Firebase...</p>
+                    <p className="text-xs text-zinc-400">Loading products...</p>
                   </div>
                 ) : loadError ? (
                   <div className="flex flex-col items-center justify-center h-56 gap-3">
@@ -1258,7 +1258,7 @@ export default function BarcodeCenterPage() {
                     <p className="text-xs">
                       {searchQuery || selectedCategory !== "ALL" || stockFilter !== "ALL"
                         ? "No products match the applied filters."
-                        : "No products found for this shop in Firebase."}
+                        : "No products found for this shop."}
                     </p>
                   </div>
                 ) : (

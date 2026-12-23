@@ -8,7 +8,10 @@ import {
   FileSpreadsheet,
   FileText,
   Layers,
+  Lock,
   RefreshCw,
+  Settings,
+  X,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
 import { useRBAC } from "@/lib/rbac/useRBAC";
@@ -34,6 +37,14 @@ import DateRangeDropdown from "@/components/reports/DateRangeDropdown";
 import FinancialStatementsView from "@/components/reports/FinancialStatementsView";
 import { IOSSpinner } from "@/components/ui/IOSSpinner";
 import { getStoredReceiptSettings, fetchReceiptSettings } from "@/lib/services/receiptSettingsService";
+import {
+  isStatementLocked,
+  type ShopStatementSettings,
+} from "@/lib/types/statementSettings";
+import {
+  fetchShopStatementSettings,
+  getStoredStatementSettings,
+} from "@/lib/services/statementSettingsService";
 
 function ReportsPageContent() {
   const router = useRouter();
@@ -49,6 +60,11 @@ function ReportsPageContent() {
 
   // Open/Close Modal State for Statements Sidebar
   const [isModalOpen, setIsModalOpen] = useState(false);
+  // Locked Pro Statement prompt modal
+  const [lockedPromptStatement, setLockedPromptStatement] = useState<{
+    id: AccountingReportType;
+    title: string;
+  } | null>(null);
 
   // Date Filter State
   const [datePreset, setDatePreset] = useState<DateRangePreset>("this_month");
@@ -89,6 +105,9 @@ function ReportsPageContent() {
   const [shopCurrency, setShopCurrency] = useState<string>(() =>
     getStoredReceiptSettings(currentShopId, currentShopName).currency || "LKR"
   );
+  const [statementSettings, setStatementSettings] = useState<ShopStatementSettings>(() =>
+    getStoredStatementSettings(currentShopId)
+  );
 
   useEffect(() => {
     if (!currentShopId) return;
@@ -97,7 +116,36 @@ function ReportsPageContent() {
     fetchReceiptSettings(currentShopId, currentShopName).then((remote) => {
       setShopCurrency(remote.currency || "LKR");
     });
+
+    const localStmt = getStoredStatementSettings(currentShopId);
+    setStatementSettings(localStmt);
+    fetchShopStatementSettings(currentShopId).then((remoteStmt) => {
+      setStatementSettings(remoteStmt);
+    });
   }, [currentShopId, currentShopName]);
+
+  const lockedStatementIds = useMemo(() => {
+    const set = new Set<AccountingReportType>();
+    for (const stmt of STATEMENTS_CONFIG) {
+      if (isStatementLocked(stmt.id, statementSettings)) {
+        set.add(stmt.id);
+      }
+    }
+    return set;
+  }, [statementSettings]);
+
+  // If user landed directly via URL on a locked statement, fall back safely and show unlock prompt
+  useEffect(() => {
+    if (lockedStatementIds.has(activeReport)) {
+      const cfg = STATEMENTS_CONFIG.find((s) => s.id === activeReport);
+      setLockedPromptStatement({
+        id: activeReport,
+        title: cfg?.title || "Pro Statement",
+      });
+      const fallback = STATEMENTS_CONFIG.find((s) => !lockedStatementIds.has(s.id))?.id || "pnl";
+      setActiveReport(fallback);
+    }
+  }, [activeReport, lockedStatementIds]);
 
   const loadData = async (targetShopId: string, silent = false) => {
     if (!targetShopId) return;
@@ -133,8 +181,16 @@ function ReportsPageContent() {
     }
   };
 
-  // Handle URL param changes when report changes
+  // Handle URL param changes when report changes (blocking locked Pro Statements)
   const handleSelectReport = (reportId: AccountingReportType) => {
+    if (lockedStatementIds.has(reportId)) {
+      const cfg = STATEMENTS_CONFIG.find((s) => s.id === reportId);
+      setLockedPromptStatement({
+        id: reportId,
+        title: cfg?.title || "Pro Statement",
+      });
+      return;
+    }
     setActiveReport(reportId);
     if (typeof window !== "undefined") {
       const url = new URL(window.location.href);
@@ -143,15 +199,18 @@ function ReportsPageContent() {
     }
   };
 
-  // Generate Master Reports Data based strictly on the current shop ID
+  // Generate Master Reports Data based strictly on the current shop ID + statement settings
   const masterReport = useMemo(() => {
     return generateMasterAccountingReport(
       currentShopId || "SHOP",
       currentShopName,
       dateFilter,
-      rawData
+      {
+        ...rawData,
+        statementSettings,
+      }
     );
-  }, [currentShopId, currentShopName, dateFilter, rawData]);
+  }, [currentShopId, currentShopName, dateFilter, rawData, statementSettings]);
 
   // Active statement config
   const activeConfig = useMemo(() => {
@@ -302,8 +361,72 @@ function ReportsPageContent() {
             <AccountingStatementsSidebar
               selectedReport={activeReport}
               onSelectReport={handleSelectReport}
+              lockedStatementIds={lockedStatementIds}
               onClose={() => setIsModalOpen(false)}
             />
+          </div>
+        </div>
+      )}
+
+      {/* ── Locked Pro Statement Modal ─────────────────────────────── */}
+      {lockedPromptStatement && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
+          onClick={() => setLockedPromptStatement(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-[#10121a] border border-white/12 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    {lockedPromptStatement.title} is Locked
+                  </h3>
+                  <p className="text-[11px] text-amber-300/90">Pro Statement</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLockedPromptStatement(null)}
+                className="p-1.5 rounded-lg bg-white/5 text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-zinc-300 leading-relaxed">
+              <p>
+                Go to <span className="font-semibold text-white">Settings → Statements &amp; Pro</span>{" "}
+                to configure required financial details (such as Total Liabilities, Owner&apos;s Capital,
+                and Opening Cash &amp; Bank balances) and unlock Pro Statements.
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-white/10 flex items-center justify-end gap-2 bg-white/[0.01]">
+              <button
+                type="button"
+                onClick={() => setLockedPromptStatement(null)}
+                className="px-3.5 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-medium text-zinc-300 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLockedPromptStatement(null);
+                  router.push("/shop/settings?view=statements");
+                }}
+                className="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>Go to Settings &amp; Unlock</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

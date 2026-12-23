@@ -1781,8 +1781,8 @@ export default function ShopDashboardPOS() {
       setIsPaymentModalOpen(false);
       setIsReceiptOpen(true);
     } catch (err: any) {
-      console.error("[DashboardPOS] Error saving sale to Firestore:", err);
-      alert(err.message || "Failed to record sale in Firebase. Please check connection.");
+      console.error("[DashboardPOS] Error completing sale:", err);
+      alert(err.message || "Failed to complete sale. Please check your connection and try again.");
     } finally {
       setIsSavingSale(false);
     }
@@ -1959,7 +1959,7 @@ export default function ShopDashboardPOS() {
             {/* Live Date Time */}
             <div className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.03] border border-white/[0.06] text-xs text-zinc-300 font-mono">
               <Clock className="w-3.5 h-3.5 text-zinc-400" />
-              <span>{currentDateTime || "Syncing clock…"}</span>
+              <span>{currentDateTime || ""}</span>
             </div>
 
             {/* Online / Offline status toggle (auto-syncs offline queue when toggled back Online) */}
@@ -2240,9 +2240,8 @@ export default function ShopDashboardPOS() {
                   </div>
                 )
               ) : isLoadingCatalog ? (
-                <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs py-20 gap-2">
-                  <div className="w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
-                  <p>Loading shop products from Firebase...</p>
+                <div className="h-full flex items-center justify-center py-20" role="status" aria-label="Loading products">
+                  <div className="w-7 h-7 border-2 border-orange-500/30 border-t-orange-500 rounded-full animate-spin" />
                 </div>
               ) : products.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs py-20 text-center max-w-sm mx-auto">
@@ -2251,7 +2250,7 @@ export default function ShopDashboardPOS() {
                   </div>
                   <p className="font-semibold text-zinc-300 text-sm">No Products in Shop Catalog</p>
                   <p className="text-zinc-500 mt-1 text-xs mb-4">
-                    This shop currently has no products stored in Firebase. Add categories and products to start billing.
+                    No products have been added to this shop yet. Add categories and products to start billing.
                   </p>
                   <button
                     type="button"
@@ -3599,18 +3598,15 @@ export default function ShopDashboardPOS() {
         branchName={activeBranchName}
       />
 
-      {/* 4. Asynchronous Cloud Ledger Syncing Overlay */}
+      {/* 4. Sale Processing Loading Indicator */}
       {isSavingSale && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md animate-in fade-in duration-150">
-          <div className="p-6 rounded-2xl bg-[#10121a] border border-white/10 shadow-2xl flex flex-col items-center gap-4 text-center max-w-sm">
-            <div className="w-12 h-12 rounded-full border-2 border-orange-500/30 border-t-orange-500 animate-spin flex items-center justify-center" />
-            <div>
-              <h3 className="text-sm font-bold text-white">Finalizing Sale</h3>
-              <p className="text-xs text-zinc-400 mt-1">
-                Persisting product snapshots & syncing cloud audit ledger...
-              </p>
-            </div>
-          </div>
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Processing"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
+        >
+          <div className="w-10 h-10 rounded-full border-2 border-orange-500/25 border-t-orange-500 animate-spin" />
         </div>
       )}
 

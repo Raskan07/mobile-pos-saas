@@ -144,7 +144,7 @@ export default function StaffDirectoryPage() {
                 </span>
               </h1>
               <p className="text-xs text-zinc-400">
-                User accounts bound to specific Shop IDs with Firebase Authentication
+                User accounts bound to specific Shop IDs
               </p>
             </div>
           </div>
@@ -262,7 +262,7 @@ export default function StaffDirectoryPage() {
                   <th className="py-4 px-5">Username & Password</th>
                   <th className="py-4 px-5">Assigned Shop / Branch</th>
                   <th className="py-4 px-5">Role</th>
-                  <th className="py-4 px-5">Firebase UID</th>
+                  <th className="py-4 px-5">User ID</th>
                   <th className="py-4 px-5 text-right">Actions</th>
                 </tr>
               </thead>

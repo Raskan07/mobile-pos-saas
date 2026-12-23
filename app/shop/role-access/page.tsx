@@ -187,7 +187,7 @@ export default function ShopRoleAccessPage() {
       },
       () => {
         setIsLoadingRoles(false);
-        showToast("Failed to load role permissions from Firebase.", "error");
+        showToast("Failed to load role permissions.", "error");
       }
     );
 
@@ -407,7 +407,7 @@ export default function ShopRoleAccessPage() {
         },
         adminUser: activeUser,
       });
-      showToast(`Permissions saved to Firebase for role "${savedSelectedRoleDoc.roleLabel || selectedRoleId}"`);
+      showToast(`Permissions saved for role "${savedSelectedRoleDoc.roleLabel || selectedRoleId}"`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to save permissions";
       showToast(msg, "error");
@@ -817,16 +817,13 @@ export default function ShopRoleAccessPage() {
                     <h2 className="text-lg font-bold text-white capitalize">
                       {savedSelectedRoleDoc.roleLabel || selectedRoleId} Permissions
                     </h2>
-                    <span className="px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/[0.08] text-[11px] font-mono text-zinc-300">
-                      shops/{shop?.shopId}/rolePermissions/{selectedRoleId}
-                    </span>
                     {hasUnsavedChanges ? (
                       <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] font-semibold animate-pulse">
-                        Unsaved Modifications
+                        Unsaved Changes
                       </span>
                     ) : (
                       <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium">
-                        Synced with Firebase
+                        Saved
                       </span>
                     )}
                   </div>
@@ -863,7 +860,7 @@ export default function ShopRoleAccessPage() {
                     ) : (
                       <Save className="w-3.5 h-3.5" />
                     )}
-                    <span>{isSavingRole ? "Saving to Firebase…" : "Save Changes"}</span>
+                    <span>{isSavingRole ? "Saving…" : "Save Changes"}</span>
                   </button>
                 </div>
               </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { Lock } from "lucide-react";
 import { AccountingReportType } from "@/lib/types/accountingReport";
 import {
   STATEMENTS_CONFIG,
@@ -13,11 +14,13 @@ export type { StatementConfig };
 interface StatementPillsGridProps {
   selectedReport: AccountingReportType;
   onSelectReport: (id: AccountingReportType) => void;
+  lockedStatementIds?: Set<AccountingReportType>;
 }
 
 export default function StatementPillsGrid({
   selectedReport,
   onSelectReport,
+  lockedStatementIds,
 }: StatementPillsGridProps) {
   return (
     <div className="w-full">
@@ -39,7 +42,8 @@ export default function StatementPillsGrid({
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
         {STATEMENTS_CONFIG.map((stmt) => {
           const Icon = stmt.icon;
-          const isSelected = selectedReport === stmt.id;
+          const isLocked = Boolean(lockedStatementIds?.has(stmt.id));
+          const isSelected = !isLocked && selectedReport === stmt.id;
 
           return (
             <button
@@ -47,7 +51,9 @@ export default function StatementPillsGrid({
               type="button"
               onClick={() => onSelectReport(stmt.id)}
               className={`group relative text-left p-3 rounded-xl transition-all duration-150 cursor-pointer border flex flex-col justify-between ${
-                isSelected
+                isLocked
+                  ? "bg-white/[0.015] hover:bg-amber-500/[0.07] border-amber-500/20 opacity-80"
+                  : isSelected
                   ? "bg-gradient-to-b from-white/[0.12] to-white/[0.06] border-white/30 shadow-lg shadow-black/40 ring-1 ring-white/20"
                   : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.07] hover:border-white/[0.15]"
               }`}
@@ -56,14 +62,20 @@ export default function StatementPillsGrid({
               <div className="flex items-start justify-between w-full mb-2">
                 <div
                   className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors ${
-                    isSelected
+                    isLocked
+                      ? "bg-amber-500/15 text-amber-300"
+                      : isSelected
                       ? "bg-white text-zinc-950 font-bold"
                       : "bg-white/[0.06] text-zinc-300 group-hover:text-white group-hover:bg-white/[0.1]"
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Icon className="w-3.5 h-3.5" />}
                 </div>
-                {stmt.badge && (
+                {isLocked ? (
+                  <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    Pro Locked
+                  </span>
+                ) : stmt.badge ? (
                   <span
                     className={`text-[9px] font-medium px-1.5 py-0.5 rounded ${
                       stmt.badge === "SST Audit"
@@ -73,7 +85,7 @@ export default function StatementPillsGrid({
                   >
                     {stmt.badge}
                   </span>
-                )}
+                ) : null}
               </div>
 
               {/* Title & Description */}

@@ -1390,7 +1390,7 @@ export default function ShopSalesLedgerPage() {
                       <th className="py-3 px-4">Date & Time</th>
                       <th className="py-3 px-4">Operator</th>
                       <th className="py-3 px-4">Customer</th>
-                      <th className="py-3 px-4">Items Snapshot</th>
+                      <th className="py-3 px-4">Items</th>
                       <th className="py-3 px-4">Payment</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Grand Total</th>
@@ -3052,7 +3052,7 @@ export default function ShopSalesLedgerPage() {
                 </div>
               ) : (
                 <div className="p-3 rounded-xl bg-rose-950/20 border border-rose-900/40 text-rose-300 text-[11px] leading-relaxed">
-                  Warning: Hard deletion permanently removes this transaction from cloud records.
+                  Warning: Hard deletion permanently removes this transaction.
                 </div>
               )}
 

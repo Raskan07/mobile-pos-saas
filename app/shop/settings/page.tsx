@@ -50,6 +50,7 @@ import {
   User,
   ArrowLeftRight,
   Package,
+  Scale,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
 import { useRBAC } from "@/lib/rbac/useRBAC";
@@ -57,6 +58,7 @@ import { SettingsSubPermissionId } from "@/lib/types/user";
 import UserProfileWorkspace from "@/components/settings/UserProfileWorkspace";
 import BillTransferLogsWorkspace from "@/components/settings/BillTransferLogsWorkspace";
 import StockSettingsWorkspace from "@/components/settings/StockSettingsWorkspace";
+import StatementsSettingsWorkspace from "@/components/settings/StatementsSettingsWorkspace";
 import { ReceiptSettings, DEFAULT_RECEIPT_SETTINGS } from "@/lib/types/receiptSettings";
 import {
   getStoredReceiptSettings,
@@ -77,6 +79,7 @@ type ActiveView =
   | "hardware"
   | "tax"
   | "stock"
+  | "statements"
   | "audio"
   | "security"
   | "bill_transfer_logs";
@@ -149,6 +152,7 @@ export default function ShopSettingsPage() {
         "hardware",
         "tax",
         "stock",
+        "statements",
         "audio",
         "security",
         "bill_transfer_logs",
@@ -320,6 +324,7 @@ export default function ShopSettingsPage() {
     { id: "hardware", subKey: "hardware_printer", label: "Hardware & Printers", icon: Printer },
     { id: "tax", subKey: "currency", label: "Tax & Currency", icon: Percent },
     { id: "stock", subKey: "stock_settings", label: "Stock Settings", icon: Package },
+    { id: "statements", subKey: "statements_settings", label: "Statements & Pro", icon: Scale },
     { id: "audio", subKey: "audio_scanner", label: "Audio & Scanner", icon: Volume2 },
     { id: "security", subKey: "security_lock", label: "Security & Lock", icon: ShieldCheck },
     {
@@ -410,9 +415,9 @@ export default function ShopSettingsPage() {
 
           {/* Quick Terminal Status Footer */}
           <div className="mt-12 text-center text-[11px] font-mono text-zinc-600 flex items-center gap-3">
-            <span>Terminal: {shop?.shopId || "DEMO-TERMINAL"}</span>
+            <span>Terminal: {shop?.shopId || "TERMINAL"}</span>
             <span>•</span>
-            <span>Version: MVP 1.4</span>
+            <span>Version 1.4</span>
             <span>•</span>
             <span className="text-emerald-500/80">Online</span>
           </div>
@@ -1548,6 +1553,17 @@ export default function ShopSettingsPage() {
       {/* ────────────────────────────────────────────────────────────────────── */}
       {activeView === "bill_transfer_logs" && (
         <BillTransferLogsWorkspace
+          onBack={() => handleSelectView("menu")}
+          showToast={showToast}
+          currency={taxConfig.currency || "LKR"}
+        />
+      )}
+
+      {/* ────────────────────────────────────────────────────────────────────── */}
+      {/* 9. STATEMENTS & PRO MANAGEMENT SUBVIEW                                 */}
+      {/* ────────────────────────────────────────────────────────────────────── */}
+      {activeView === "statements" && (
+        <StatementsSettingsWorkspace
           onBack={() => handleSelectView("menu")}
           showToast={showToast}
           currency={taxConfig.currency || "LKR"}

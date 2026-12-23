@@ -123,7 +123,7 @@ export function ShopDataFilterDemo({ shops }: ShopDataFilterDemoProps) {
         <div className="lg:col-span-8 space-y-3">
           <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
             <FileCode className="w-3.5 h-3.5 text-orange-400" />
-            Executed Firestore Query Filter
+            Active Shop Filter
           </label>
 
           <div

@@ -420,7 +420,7 @@ function PnLView({
         <div className="divide-y divide-stone-200">
           {activeExpenses.length === 0 ? (
             <div className="py-4 text-xs text-slate-500 italic">
-              No operating or salary expenses recorded in Firestore for this period.
+              No operating or salary expenses recorded for this period.
             </div>
           ) : (
             activeExpenses.map((exp, idx) => (

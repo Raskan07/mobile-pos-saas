@@ -585,7 +585,7 @@ export function AddShopModal({
                     Shop Created Successfully!
                   </h3>
                   <p className="text-[11px] text-zinc-400">
-                    Firestore collection <code className="text-orange-300">shops</code> updated
+                    Shop profile created and ready to use
                   </p>
                 </div>
               </div>

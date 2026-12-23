@@ -19,6 +19,7 @@ import {
   Layers,
   ChevronRight,
   Wrench,
+  Lock,
 } from "lucide-react";
 import { AccountingReportType } from "@/lib/types/accountingReport";
 
@@ -153,6 +154,7 @@ const CATEGORIES: ("Financials" | "Operations" | "Ledgers & Tax" | "Working Capi
 interface AccountingStatementsSidebarProps {
   selectedReport: AccountingReportType;
   onSelectReport: (id: AccountingReportType) => void;
+  lockedStatementIds?: Set<AccountingReportType>;
   onClose?: () => void;
   className?: string;
 }
@@ -160,6 +162,7 @@ interface AccountingStatementsSidebarProps {
 export default function AccountingStatementsSidebar({
   selectedReport,
   onSelectReport,
+  lockedStatementIds,
   onClose,
   className = "",
 }: AccountingStatementsSidebarProps) {
@@ -272,7 +275,8 @@ export default function AccountingStatementsSidebar({
               <div className="space-y-0.5">
                 {items.map((stmt) => {
                   const Icon = stmt.icon;
-                  const isSelected = selectedReport === stmt.id;
+                  const isLocked = Boolean(lockedStatementIds?.has(stmt.id));
+                  const isSelected = !isLocked && selectedReport === stmt.id;
 
                   return (
                     <button
@@ -280,7 +284,9 @@ export default function AccountingStatementsSidebar({
                       type="button"
                       onClick={() => handleItemClick(stmt.id)}
                       className={`w-full group relative text-left px-2 py-1.5 rounded-lg transition-all duration-150 cursor-pointer flex items-center justify-between border ${
-                        isSelected
+                        isLocked
+                          ? "bg-white/[0.015] hover:bg-amber-500/[0.07] border-transparent hover:border-amber-500/25 opacity-80"
+                          : isSelected
                           ? "bg-gradient-to-r from-white/[0.12] to-white/[0.06] border-white/25 shadow-sm shadow-black/30"
                           : "bg-transparent hover:bg-white/[0.04] border-transparent hover:border-white/[0.06]"
                       }`}
@@ -289,12 +295,14 @@ export default function AccountingStatementsSidebar({
                         {/* Icon (Compact 20x20) */}
                         <div
                           className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 transition-colors ${
-                            isSelected
+                            isLocked
+                              ? "bg-amber-500/10 text-amber-400"
+                              : isSelected
                               ? "bg-white text-zinc-950 font-bold shadow-xs"
                               : "bg-white/[0.05] text-zinc-400 group-hover:text-white group-hover:bg-white/[0.09]"
                           }`}
                         >
-                          <Icon className="w-3 h-3" />
+                          {isLocked ? <Lock className="w-3 h-3" /> : <Icon className="w-3 h-3" />}
                         </div>
 
                         {/* Title & Badge */}
@@ -302,14 +310,20 @@ export default function AccountingStatementsSidebar({
                           <div className="flex items-center gap-1">
                             <span
                               className={`text-[11px] font-medium leading-tight truncate transition-colors ${
-                                isSelected
+                                isLocked
+                                  ? "text-zinc-400 group-hover:text-amber-200"
+                                  : isSelected
                                   ? "text-white font-semibold"
                                   : "text-zinc-300 group-hover:text-white"
                               }`}
                             >
                               {stmt.title}
                             </span>
-                            {stmt.badge && (
+                            {isLocked ? (
+                              <span className="text-[7.5px] font-semibold px-1 py-0.2 rounded shrink-0 uppercase tracking-tight bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                Pro Locked
+                              </span>
+                            ) : stmt.badge ? (
                               <span
                                 className={`text-[7.5px] font-semibold px-1 py-0.2 rounded shrink-0 uppercase tracking-tight ${
                                   stmt.badge === "SST Audit"
@@ -319,22 +333,26 @@ export default function AccountingStatementsSidebar({
                               >
                                 {stmt.badge}
                               </span>
-                            )}
+                            ) : null}
                           </div>
                           <p className="text-[9px] text-zinc-500 truncate mt-0.5 group-hover:text-zinc-400">
-                            {stmt.description}
+                            {isLocked ? "Go to Settings to unlock Pro Statements" : stmt.description}
                           </p>
                         </div>
                       </div>
 
-                      {/* Right indicator arrow */}
-                      <ChevronRight
-                        className={`w-3 h-3 shrink-0 transition-all ${
-                          isSelected
-                            ? "text-white opacity-100"
-                            : "text-zinc-500 opacity-0 group-hover:opacity-100"
-                        }`}
-                      />
+                      {/* Right indicator */}
+                      {isLocked ? (
+                        <Lock className="w-3 h-3 shrink-0 text-amber-400/80" />
+                      ) : (
+                        <ChevronRight
+                          className={`w-3 h-3 shrink-0 transition-all ${
+                            isSelected
+                              ? "text-white opacity-100"
+                              : "text-zinc-500 opacity-0 group-hover:opacity-100"
+                          }`}
+                        />
+                      )}
 
                       {/* Active Indicator Bar */}
                       {isSelected && (

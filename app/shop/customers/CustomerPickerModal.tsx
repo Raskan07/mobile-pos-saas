@@ -488,7 +488,7 @@ export default function CustomerPickerModal({
                   Quick Customer Registration
                 </h3>
                 <p className="text-[11px] text-zinc-400 mt-0.5">
-                  Save customer to Firestore and immediately attach to active bill.
+                  Save customer and immediately attach to active bill.
                 </p>
               </div>
             </div>
@@ -617,7 +617,7 @@ export default function CustomerPickerModal({
                 {isSaving ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-zinc-300" />
-                    <span>Saving to Firestore…</span>
+                    <span>Saving…</span>
                   </>
                 ) : (
                   <>

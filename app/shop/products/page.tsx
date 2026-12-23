@@ -2951,7 +2951,7 @@ function AddProductModal({
       const downloadUrl = await uploadProductImage(shopId, file);
       setUploadedImages((prev) => [...prev, downloadUrl]);
     } catch (err) {
-      alert("Failed to upload image to Firebase Storage.");
+      alert("Failed to upload product image. Please try again.");
     } finally {
       setIsUploadingImage(false);
       if (fileInputRef.current) fileInputRef.current.value = "";

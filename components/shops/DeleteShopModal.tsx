@@ -149,7 +149,7 @@ export function DeleteShopModal({
           )}
 
           <p className="text-zinc-300 leading-relaxed">
-            Are you sure you want to permanently delete this shop? All branch data, configuration, and credentials will be removed from Firestore.
+            Are you sure you want to permanently delete this shop? All branch data, configuration, and credentials will be permanently removed.
           </p>
 
           {/* Shop Highlight Box */}
