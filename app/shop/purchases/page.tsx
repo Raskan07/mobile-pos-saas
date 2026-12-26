@@ -44,6 +44,7 @@ import {
   Check,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
+import { useRBAC } from "@/lib/rbac/useRBAC";
 import {
   subscribeToPurchases,
   filterPurchases,
@@ -74,6 +75,7 @@ type DatePreset =
 export default function PurchaseHistoryPage() {
   const router = useRouter();
   const { shop, user, isAuthenticated, isLoading: authLoading } = useShopAuth();
+  const { isShopAdmin, canAccessModule, hasPermission } = useRBAC();
 
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -534,7 +536,11 @@ export default function PurchaseHistoryPage() {
     document.body.removeChild(link);
   };
 
-  const canManage = canUserManagePurchases(user?.role, user?.permissions);
+  const canManage =
+    isShopAdmin ||
+    canAccessModule("purchase_history") ||
+    hasPermission("purchases:manage") ||
+    canUserManagePurchases(user?.role, user?.permissions);
 
   const handleConfirmDelete = async () => {
     if (!shop?.shopId || !user || !purchaseToDelete) return;

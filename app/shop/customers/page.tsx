@@ -36,6 +36,7 @@ import {
   Gift,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
+import { useRBAC } from "@/lib/rbac/useRBAC";
 import {
   subscribeToCustomers,
   createCustomer,
@@ -121,7 +122,12 @@ export default function CustomersPage() {
     return filterCustomers(customers, searchQuery);
   }, [customers, searchQuery]);
 
-  const canManage = canManageCustomers(user?.role, user?.permissions);
+  const { isShopAdmin, canAccessModule, hasPermission } = useRBAC();
+  const canManage =
+    isShopAdmin ||
+    canAccessModule("customers") ||
+    hasPermission("customers:manage") ||
+    canManageCustomers(user?.role, user?.permissions);
 
   // ── Form handlers ──────────────────────────────────────────────────────────
 

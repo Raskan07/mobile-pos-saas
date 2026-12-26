@@ -40,6 +40,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
+import { useRBAC } from "@/lib/rbac/useRBAC";
 import {
   recordPurchasePayment,
   updateChequeStatus,
@@ -72,6 +73,7 @@ export default function PurchaseDetailDrawer({
   onUpdated,
 }: PurchaseDetailDrawerProps) {
   const { shop, user } = useShopAuth();
+  const { isShopAdmin, canAccessModule, hasPermission } = useRBAC();
   const [activeTab, setActiveTab] = useState<TabType>("ITEMS");
 
   // Receive stock modal state
@@ -108,7 +110,11 @@ export default function PurchaseDetailDrawer({
 
   if (!purchase) return null;
 
-  const canManage = canUserManagePurchases(user?.role, user?.permissions);
+  const canManage =
+    isShopAdmin ||
+    canAccessModule("purchase_history") ||
+    hasPermission("purchases:manage") ||
+    canUserManagePurchases(user?.role, user?.permissions);
 
   // Status Badge Configs
   const getPurchaseStatusBadge = (status: PurchaseStatus) => {

@@ -36,6 +36,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { useShopAuth } from "@/lib/context/ShopAuthContext";
+import { useRBAC } from "@/lib/rbac/useRBAC";
 import {
   Category,
   Subcategory,
@@ -118,6 +119,7 @@ function formatLKR(val: number): string {
 export default function ProductsCatalogPage() {
   const router = useRouter();
   const shopAuth = useShopAuth();
+  const { isShopAdmin, canAccessModule, hasPermission } = useRBAC();
 
   // Shop & User Context
   const shop = shopAuth?.shop || {
@@ -160,7 +162,10 @@ export default function ProductsCatalogPage() {
     [user]
   );
 
-  const canManage = user.role === "admin" || user.role === "manager";
+  const canManage =
+    isShopAdmin ||
+    canAccessModule("products") ||
+    hasPermission("products:manage");
 
   // Hierarchy Navigation State
   const [selectedCategory, setSelectedCategory] = useState<Category | null>(null);
