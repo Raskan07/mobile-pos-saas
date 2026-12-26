@@ -28,6 +28,11 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "Mobile POS SaaS",
   description: "Next-generation Mobile POS SaaS Platform",
+  icons: {
+    icon: [{ url: "/assets/fav.png", type: "image/png" }],
+    shortcut: ["/assets/fav.png"],
+    apple: [{ url: "/assets/fav.png", type: "image/png" }],
+  },
 };
 
 export default function RootLayout({
