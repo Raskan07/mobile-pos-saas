@@ -165,8 +165,9 @@ service cloud.firestore {
       }
 
       // 4. Shop Branches (`shops/{shopId}/branches/{branchId}`)
+      //    Readable before login so the Shop Login and Mobile Scanner branch pickers can list branches.
       match /branches/{branchId} {
-        allow read: if belongsToShop(shopId);
+        allow read: if true;
         allow create, update, delete: if isShopAdminFor(shopId);
       }
 

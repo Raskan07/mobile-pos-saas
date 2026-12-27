@@ -83,8 +83,85 @@ export function ShopAuthProvider({ children }: { children: React.ReactNode }) {
 
         const stored = sessionStorage.getItem(STORAGE_KEY);
         if (!stored) {
-          setIsLoading(false);
-          setIsPermissionsLoading(false);
+          // Fallback: if the server HttpOnly `skyfox_shop_session` cookie is valid (e.g. new tab
+          // or fresh navigation after login in production), hydrate from GET /api/auth/shop/session
+          try {
+            const res = await fetch("/api/auth/shop/session", {
+              method: "GET",
+              credentials: "include",
+              cache: "no-store",
+            });
+            if (res.ok) {
+              const data = await res.json().catch(() => null);
+              if (!isCancelled && data?.authenticated && data.session?.shopId && data.session?.uid) {
+                const s = data.session;
+                const normShopId = normalizeShopId(s.shopId);
+                const cleanRole = (s.role || "cashier").trim().toLowerCase();
+                const hydratedUser: ShopUser = {
+                  uid: s.uid,
+                  username: s.username,
+                  displayName: s.displayName || s.username,
+                  email: "",
+                  role: s.role || "cashier",
+                  shopId: normShopId,
+                  shopName: s.shopName || normShopId,
+                  branchId: s.branchId || DEFAULT_BRANCH_ID,
+                  branchName: s.branchName || "Main Branch",
+                  primaryBranchId: s.branchId || DEFAULT_BRANCH_ID,
+                  assignedBranchIds: [s.branchId || DEFAULT_BRANCH_ID],
+                  allBranchesAccess: cleanRole === "admin",
+                  permissions: [s.role || "cashier"],
+                  status: "active",
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                };
+                const hydratedShop: Shop = {
+                  id: normShopId,
+                  shopId: normShopId,
+                  shopName: s.shopName || normShopId,
+                  ownerName: s.displayName || s.username || "Owner",
+                  phone: "",
+                  address: "",
+                  status: "active",
+                  createdAt: Date.now(),
+                  updatedAt: Date.now(),
+                };
+                const hydratedSession: ShopSession = {
+                  shopId: normShopId,
+                  shopName: hydratedShop.shopName,
+                  user: hydratedUser,
+                  loginTime: s.iat || Date.now(),
+                };
+                const initialPerms = normalizeRolePermissionDocument(normShopId, cleanRole, null);
+                try {
+                  sessionStorage.setItem(STORAGE_KEY, JSON.stringify(hydratedSession));
+                } catch {
+                  // ignore storage quota
+                }
+                setShop(hydratedShop);
+                setUser(hydratedUser);
+                setSession(hydratedSession);
+                setRolePermissions(initialPerms);
+                setActiveBranchId(s.branchId || DEFAULT_BRANCH_ID);
+                setActiveBranchName(s.branchName || "Main Branch");
+                setIsLoading(false);
+                setIsPermissionsLoading(false);
+
+                verifyShopExists(normShopId)
+                  .then((validShop) => {
+                    if (!isCancelled && validShop) setShop(validShop);
+                  })
+                  .catch(() => {});
+                return;
+              }
+            }
+          } catch {
+            // Fall through to unauthenticated state
+          }
+          if (!isCancelled) {
+            setIsLoading(false);
+            setIsPermissionsLoading(false);
+          }
           return;
         }
 

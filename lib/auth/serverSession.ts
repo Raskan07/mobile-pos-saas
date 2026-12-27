@@ -246,12 +246,38 @@ export async function verifyShopServerSessionToken(
 }
 
 /**
+ * Detects whether an incoming request arrived over HTTPS (including behind Vercel / reverse proxies).
+ */
+export function isRequestHttps(request?: {
+  nextUrl?: { protocol?: string };
+  headers?: { get(name: string): string | null };
+} | null): boolean {
+  if (!request) {
+    return process.env.NODE_ENV === "production";
+  }
+  const forwardedProto = request.headers?.get("x-forwarded-proto");
+  if (forwardedProto) {
+    return forwardedProto.split(",")[0].trim().toLowerCase() === "https";
+  }
+  if (request.nextUrl?.protocol) {
+    return request.nextUrl.protocol.toLowerCase() === "https:";
+  }
+  return process.env.NODE_ENV === "production";
+}
+
+/**
  * Standard secure HttpOnly cookie options for server responses.
  */
-export function getSecureCookieOptions(maxAgeSeconds = SESSION_DURATION_SECONDS) {
+export function getSecureCookieOptions(
+  maxAgeSeconds = SESSION_DURATION_SECONDS,
+  secureOverride?: boolean
+) {
   return {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
+    secure:
+      typeof secureOverride === "boolean"
+        ? secureOverride
+        : process.env.NODE_ENV === "production",
     sameSite: "lax" as const,
     path: "/",
     maxAge: maxAgeSeconds,

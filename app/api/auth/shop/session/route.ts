@@ -18,6 +18,7 @@ import {
   createShopServerSessionToken,
   verifyShopServerSessionToken,
   getSecureCookieOptions,
+  isRequestHttps,
 } from "@/lib/auth/serverSession";
 import { getAdminAuth } from "@/lib/firebaseAdmin";
 
@@ -87,7 +88,7 @@ export async function POST(request: NextRequest) {
     response.cookies.set(
       SHOP_SESSION_COOKIE_NAME,
       token,
-      getSecureCookieOptions()
+      getSecureCookieOptions(undefined, isRequestHttps(request))
     );
 
     return response;
@@ -113,13 +114,13 @@ export async function GET(request: NextRequest) {
   });
 }
 
-export async function DELETE() {
+export async function DELETE(request: NextRequest) {
   const response = NextResponse.json(
     { authenticated: false, loggedOut: true },
     { headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
   );
   response.cookies.set(SHOP_SESSION_COOKIE_NAME, "", {
-    ...getSecureCookieOptions(0),
+    ...getSecureCookieOptions(0, isRequestHttps(request)),
     maxAge: 0,
     expires: new Date(0),
   });

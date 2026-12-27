@@ -177,11 +177,28 @@ export default function MobileScannerPage() {
       setVerifiedShop(shop);
       setShopIdInput(shop.shopId);
 
-      // Load real shop branches
-      let branchList = await getBranches(shop.shopId);
-      if (branchList.length === 0) {
-        const def = await ensureDefaultBranch(shop.shopId, shop.shopName, shop.address, shop.phone);
-        branchList = [def];
+      // Load real shop branches (with safe Main Branch fallback if branch read is restricted)
+      let branchList: Branch[] = [];
+      try {
+        branchList = await getBranches(shop.shopId);
+        if (branchList.length === 0) {
+          const def = await ensureDefaultBranch(shop.shopId, shop.shopName, shop.address, shop.phone);
+          branchList = [def];
+        }
+      } catch {
+        branchList = [
+          {
+            id: DEFAULT_BRANCH_ID,
+            branchId: DEFAULT_BRANCH_ID,
+            shopId: shop.shopId,
+            name: "Main Branch",
+            code: "MAIN",
+            isDefault: true,
+            status: "active",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        ];
       }
       const activeBranches = branchList.filter((b) => b.status !== "inactive");
       const finalBranches = activeBranches.length > 0 ? activeBranches : branchList;

@@ -29,6 +29,7 @@ import {
   createSuperAdminSessionToken,
   verifySuperAdminSessionToken,
   getSecureCookieOptions,
+  isRequestHttps,
 } from "@/lib/auth/serverSession";
 
 const SUPER_ADMINS_COLLECTION = "super_admins";
@@ -216,7 +217,7 @@ export async function POST(request: NextRequest) {
     response.cookies.set(
       SUPER_ADMIN_COOKIE_NAME,
       token,
-      getSecureCookieOptions()
+      getSecureCookieOptions(undefined, isRequestHttps(request))
     );
 
     return response;

@@ -33,7 +33,6 @@ import {
 } from "lucide-react";
 import {
   verifyShopExists,
-  authenticateShopUser,
   normalizeShopId,
   getShopUsersRef,
   createShopUserNested,
@@ -314,18 +313,13 @@ export default function SpaceFoxShopAuthPage() {
 
     try {
       const targetBranchName = selectedBranchObj?.name || "Main Branch";
-      const { user, session } = await authenticateShopUser(
-        verifiedShop.shopId,
-        username.trim(),
-        password,
-        selectedBranchId,
-        targetBranchName
-      );
 
-      // Issue server-side HttpOnly signed session cookie for /v1-shop/* and /shop/* route protection
-      await fetch("/api/auth/shop/session", {
+      // Authoritative server-side login & HttpOnly signed session cookie issuance
+      // (verifies credentials, branch access, and sets skyfox_shop_session cookie before navigating)
+      const sessionRes = await fetch("/api/auth/shop/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           shopId: verifiedShop.shopId,
           username: username.trim(),
@@ -333,9 +327,21 @@ export default function SpaceFoxShopAuthPage() {
           selectedBranchId,
           selectedBranchName: targetBranchName,
         }),
-      }).catch(() => {});
+      });
 
-      login(session, verifiedShop, user, selectedBranchId, targetBranchName);
+      const sessionData = await sessionRes.json().catch(() => ({}));
+      if (!sessionRes.ok || !sessionData?.authenticated || !sessionData?.user || !sessionData?.session) {
+        throw new Error(sessionData?.error || "Invalid username or password for this shop.");
+      }
+
+      const resolvedShop = sessionData.shop || verifiedShop;
+      login(
+        sessionData.session,
+        resolvedShop,
+        sessionData.user,
+        selectedBranchId,
+        targetBranchName
+      );
 
       const isV1ShopRoute =
         typeof window !== "undefined" &&
@@ -344,18 +350,11 @@ export default function SpaceFoxShopAuthPage() {
         ? "/v1-shop/dashboard"
         : "/shop/dashboard";
 
-      // Smooth cinematic exit transition: subtle fade + slight scale
+      // Use a full navigation so the newly issued HttpOnly session cookie is guaranteed
+      // to be sent to proxy.ts on the very next request (prevents blank screen / redirect loops)
       setIsExiting(true);
-      if (pageContainerRef.current) {
-        gsap.to(pageContainerRef.current, {
-          scale: 0.985,
-          opacity: 0,
-          duration: 0.65,
-          ease: "power2.inOut",
-          onComplete: () => {
-            router.push(nextDashboardUrl);
-          },
-        });
+      if (typeof window !== "undefined") {
+        window.location.assign(nextDashboardUrl);
       } else {
         router.push(nextDashboardUrl);
       }
@@ -363,6 +362,7 @@ export default function SpaceFoxShopAuthPage() {
       console.error("Login failed:", err);
       showFloatingToast(err.message || "Invalid credentials");
       setIsLoggingIn(false);
+      setIsExiting(false);
     }
   };
 

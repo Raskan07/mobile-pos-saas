@@ -51,23 +51,7 @@ export function normalizeUsername(username: string): string {
   return (username || "").trim().toLowerCase();
 }
 
-/**
- * Cryptographic SHA-256 password hashing helper with fallback
- */
-export async function hashPassword(plainText: string): Promise<string> {
-  const trimmed = (plainText || "").trim();
-  if (typeof window !== "undefined" && window.crypto && window.crypto.subtle) {
-    try {
-      const msgBuffer = new TextEncoder().encode(trimmed);
-      const hashBuffer = await window.crypto.subtle.digest("SHA-256", msgBuffer);
-      const hashArray = Array.from(new Uint8Array(hashBuffer));
-      return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-    } catch (e) {
-      console.warn("Subtle crypto error, falling back to string hash", e);
-    }
-  }
-
-  // Pure JS fast 32-bit FNV/DJB2 hash fallback
+function legacyDjb2Hash(trimmed: string): string {
   let hash = 5381;
   for (let i = 0; i < trimmed.length; i++) {
     hash = (hash * 33) ^ trimmed.charCodeAt(i);
@@ -76,7 +60,33 @@ export async function hashPassword(plainText: string): Promise<string> {
 }
 
 /**
- * Verify password against stored hash or stored plain text
+ * Cryptographic SHA-256 password hashing helper (works identically in browser HTTPS AND Node.js server)
+ * with legacy DJB2 fallback when Web Crypto is unavailable.
+ */
+export async function hashPassword(plainText: string): Promise<string> {
+  const trimmed = (plainText || "").trim();
+  const subtle =
+    typeof globalThis !== "undefined" && globalThis.crypto?.subtle
+      ? globalThis.crypto.subtle
+      : null;
+
+  if (subtle) {
+    try {
+      const msgBuffer = new TextEncoder().encode(trimmed);
+      const hashBuffer = await subtle.digest("SHA-256", msgBuffer);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+    } catch (e) {
+      console.warn("Subtle crypto error, falling back to string hash", e);
+    }
+  }
+
+  return legacyDjb2Hash(trimmed);
+}
+
+/**
+ * Verify password against stored SHA-256 hash, legacy DJB2 hash, or stored plain text.
+ * Produces identical results on both client browser and server API routes.
  */
 export async function verifyPassword(
   enteredPassword: string,
@@ -91,10 +101,14 @@ export async function verifyPassword(
     return true;
   }
 
-  // 2. Hash match
+  // 2. Hash match (supports both SHA-256 and legacy h_... DJB2 hashes)
   if (storedHash) {
+    const cleanStoredHash = storedHash.trim();
     const enteredHash = await hashPassword(trimmedEntered);
-    if (enteredHash === storedHash) {
+    if (enteredHash === cleanStoredHash) {
+      return true;
+    }
+    if (cleanStoredHash.startsWith("h_") && legacyDjb2Hash(trimmedEntered) === cleanStoredHash) {
       return true;
     }
   }
@@ -147,20 +161,52 @@ export async function findShopUserByUsernameOrEmail(
 ): Promise<ShopUser | null> {
   const normalizedShopId = normalizeShopId(shopId);
   const clean = normalizeUsername(identifier);
+  if (!normalizedShopId || !clean) return null;
   const usersRef = getShopUsersRef(normalizedShopId);
 
-  // 1. Check by username
+  // 1. Check by exact normalized username
   const qUsername = query(usersRef, where("username", "==", clean));
   const snapUsername = await getDocs(qUsername);
   if (!snapUsername.empty) {
     return snapUsername.docs[0].data() as ShopUser;
   }
 
-  // 2. Check by email
+  // 2. Check by exact normalized email
   const qEmail = query(usersRef, where("email", "==", clean));
   const snapEmail = await getDocs(qEmail);
   if (!snapEmail.empty) {
     return snapEmail.docs[0].data() as ShopUser;
+  }
+
+  // 3. Case-insensitive scan within this shop's `shops/{shopId}/users` subcollection
+  const allShopUsersSnap = await getDocs(usersRef);
+  for (const d of allShopUsersSnap.docs) {
+    const u = d.data() as ShopUser;
+    if (
+      normalizeUsername(u.username || "") === clean ||
+      normalizeUsername(u.email || "") === clean ||
+      normalizeUsername(u.displayName || "") === clean
+    ) {
+      return u;
+    }
+  }
+
+  // 4. Tenant-scoped fallback in root `users` collection filtered strictly by `shopId`
+  try {
+    const rootUsersSnap = await getDocs(
+      query(collection(db, "users"), where("shopId", "==", normalizedShopId))
+    );
+    for (const d of rootUsersSnap.docs) {
+      const u = d.data() as ShopUser;
+      if (
+        normalizeUsername(u.username || "") === clean ||
+        normalizeUsername(u.email || "") === clean
+      ) {
+        return u;
+      }
+    }
+  } catch {
+    // Ignore optional root lookup error
   }
 
   return null;
