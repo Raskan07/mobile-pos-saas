@@ -22,18 +22,26 @@ import {
   AlertCircle,
   ArrowRight,
   Building2,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   Keyboard,
   LogOut,
+  MessageCircle,
   Minus,
   MonitorSmartphone,
   Package,
+  Phone,
   Plus,
+  Receipt,
   RefreshCw,
   ScanBarcode,
   Search,
+  Send,
   ShoppingCart,
   Trash2,
   X,
@@ -65,6 +73,19 @@ import {
   subscribeToPhoneSessionEvents,
   upsertPhoneScannerSession,
 } from "@/lib/services/phoneScannerBridgeService";
+import type { SaleRecord } from "@/lib/types/sale";
+import { fetchReceiptSettings } from "@/lib/services/receiptSettingsService";
+import {
+  DEFAULT_RECEIPT_SETTINGS,
+  type ReceiptSettings,
+} from "@/lib/types/receiptSettings";
+import {
+  initiateWhatsAppEReceiptHandoff,
+  type PublicDigitalReceiptItem,
+} from "@/lib/services/whatsappReceiptService";
+
+type ScannerPageTab = "pos_billing" | "add_barcode" | "bills";
+type BillsDateFilter = "all" | "today" | "7d";
 
 interface ActiveScannerSession {
   shopId: string;
@@ -117,6 +138,7 @@ export default function MobileScannerPage() {
   } | null>(null);
 
   // ── Phone-to-POS Live Bridge State ────────────────────────────────────────
+  const [pageTab, setPageTab] = useState<ScannerPageTab>("pos_billing");
   const [scannerMode, setScannerMode] = useState<PhoneScannerMode>("pos_billing");
   const [sendToPosEnabled, setSendToPosEnabled] = useState(true);
   const [posBridgeOnline, setPosBridgeOnline] = useState(false);
@@ -124,6 +146,26 @@ export default function MobileScannerPage() {
   const bridgeSessionIdRef = useRef<string>("");
   const scannerModeRef = useRef<PhoneScannerMode>("pos_billing");
   scannerModeRef.current = scannerMode;
+
+  // ── Bills & WhatsApp E-Receipt State ──────────────────────────────────────
+  const [shopBills, setShopBills] = useState<SaleRecord[]>([]);
+  const [loadingBills, setLoadingBills] = useState(false);
+  const [billsError, setBillsError] = useState<string | null>(null);
+  const [billsSearch, setBillsSearch] = useState("");
+  const [billsDateFilter, setBillsDateFilter] = useState<BillsDateFilter>("all");
+  const [expandedBillId, setExpandedBillId] = useState<string | null>(null);
+  const [receiptSettings, setReceiptSettings] = useState<ReceiptSettings | null>(null);
+  const [whatsappModalBill, setWhatsappModalBill] = useState<SaleRecord | null>(null);
+  const [whatsappPhoneInput, setWhatsappPhoneInput] = useState("");
+  const [whatsappSending, setWhatsappSending] = useState(false);
+  const [whatsappError, setWhatsappError] = useState<string | null>(null);
+  const [whatsappLastResult, setWhatsappLastResult] = useState<{
+    saleId: string;
+    publicReceiptUrl: string;
+    whatsappUrl: string;
+    normalizedPhone: string;
+  } | null>(null);
+  const [copiedReceiptLink, setCopiedReceiptLink] = useState(false);
 
   const showFeedback = useCallback((next: ScanFeedback) => {
     setFeedback(next);
@@ -183,15 +225,58 @@ export default function MobileScannerPage() {
     [getAuthHeaders]
   );
 
-  // Auto-load live shop + branch products whenever session shopId or branchId changes
+  // Fetch real shop + branch bills from Firestore via GET /api/sales?branchId=...
+  const fetchShopBranchBills = useCallback(
+    async (activeSession: ActiveScannerSession) => {
+      setLoadingBills(true);
+      setBillsError(null);
+      try {
+        const headers = await getAuthHeaders();
+        const params = new URLSearchParams({
+          branchId: activeSession.branchId,
+          limit: "200",
+        });
+        const res = await fetch(`/api/sales?${params.toString()}`, {
+          method: "GET",
+          headers,
+          credentials: "include",
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => null);
+        if (res.status === 401) {
+          setSession(null);
+          return;
+        }
+        if (!res.ok) {
+          setBillsError(data?.error || "Could not load bills for this branch.");
+          return;
+        }
+        setShopBills(Array.isArray(data?.sales) ? (data.sales as SaleRecord[]) : []);
+      } catch {
+        setBillsError("Network error loading bills.");
+      } finally {
+        setLoadingBills(false);
+      }
+    },
+    [getAuthHeaders]
+  );
+
+  // Auto-load live shop + branch products, bills & receipt settings whenever session changes
   useEffect(() => {
     if (!session) {
       setShopProducts([]);
       setShopProductsError(null);
+      setShopBills([]);
+      setBillsError(null);
+      setReceiptSettings(null);
       return;
     }
     void fetchShopBranchProducts(session);
-  }, [session, fetchShopBranchProducts]);
+    void fetchShopBranchBills(session);
+    void fetchReceiptSettings(session.shopId, session.shopName)
+      .then((settings) => setReceiptSettings(settings))
+      .catch(() => {});
+  }, [session, fetchShopBranchProducts, fetchShopBranchBills]);
 
   // Real-time Phone Presence Heartbeat & POS Bridge Subscription
   useEffect(() => {
@@ -486,6 +571,13 @@ export default function MobileScannerPage() {
     setCart([]);
     setShopProducts([]);
     setShopProductsError(null);
+    setShopBills([]);
+    setBillsError(null);
+    setBillsSearch("");
+    setExpandedBillId(null);
+    setWhatsappModalBill(null);
+    setWhatsappLastResult(null);
+    setPageTab("pos_billing");
     setPosBridgeOnline(false);
     setRecentBridgeEvents([]);
     setProductSearch("");
@@ -543,30 +635,224 @@ export default function MobileScannerPage() {
     [session, sendToPosEnabled]
   );
 
-  // Switch between POS Billing Mode and Add Barcode Mode (updates live session presence immediately)
-  const handleSelectScannerMode = useCallback(
-    (nextMode: PhoneScannerMode) => {
-      setScannerMode(nextMode);
-      scannerModeRef.current = nextMode;
+  // Switch between POS Billing Mode, Add Barcode Mode, and Bills & WhatsApp Mode
+  const handleSelectPageTab = useCallback(
+    (nextTab: ScannerPageTab) => {
+      setPageTab(nextTab);
+      if (nextTab === "bills") {
+        if (session) {
+          void fetchShopBranchBills(session);
+        }
+        return;
+      }
+
+      setScannerMode(nextTab);
+      scannerModeRef.current = nextTab;
       if (session && bridgeSessionIdRef.current) {
         void heartbeatPhoneScannerSession(
           session.shopId,
           bridgeSessionIdRef.current,
           session.branchId,
           session.branchName,
-          nextMode
+          nextTab
         ).catch(() => {});
       }
       showFeedback({
         kind: "success",
         message:
-          nextMode === "add_barcode"
+          nextTab === "add_barcode"
             ? "Add Barcode mode active — scan any barcode to fill the laptop Add Product form."
             : "POS Billing mode active — scans look up products and send to POS cart.",
       });
     },
-    [session, showFeedback]
+    [session, fetchShopBranchBills, showFeedback]
   );
+
+  // Open WhatsApp Receipt Modal for a selected bill
+  const openWhatsAppReceiptModal = useCallback((bill: SaleRecord) => {
+    setWhatsappModalBill(bill);
+    setWhatsappPhoneInput(bill.whatsappTargetPhone || bill.customer?.phone || "");
+    setWhatsappError(null);
+    setWhatsappLastResult(
+      bill.eReceiptUrl
+        ? {
+            saleId: bill.saleId,
+            publicReceiptUrl: bill.eReceiptUrl,
+            whatsappUrl: "",
+            normalizedPhone: bill.whatsappTargetPhone || "",
+          }
+        : null
+    );
+    setCopiedReceiptLink(false);
+  }, []);
+
+  // Generate secure digital e-receipt and open WhatsApp with pre-filled receipt message
+  const handleSendBillViaWhatsApp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!session || !whatsappModalBill || whatsappSending) return;
+
+    const cleanPhone = whatsappPhoneInput.trim();
+    if (!cleanPhone) {
+      setWhatsappError("Enter the customer's WhatsApp phone number.");
+      return;
+    }
+
+    setWhatsappSending(true);
+    setWhatsappError(null);
+    try {
+      const settingsToUse =
+        receiptSettings ||
+        (await fetchReceiptSettings(session.shopId, session.shopName).catch(
+          () => ({
+            ...DEFAULT_RECEIPT_SETTINGS,
+            headerTitle: session.shopName,
+            shopId: session.shopId,
+          })
+        ));
+
+      const bill = whatsappModalBill;
+      const safeItems: PublicDigitalReceiptItem[] = (bill.items || []).map((item) => ({
+        ...(item.lineType ? { lineType: item.lineType } : {}),
+        ...(item.repairJobNumber ? { repairJobNumber: item.repairJobNumber } : {}),
+        name: item.name,
+        ...(item.variant ? { variant: item.variant } : {}),
+        ...(item.sku ? { sku: item.sku } : {}),
+        quantity: Number(item.quantity) || 1,
+        unitPrice: Number(item.unitPrice) || 0,
+        ...(typeof item.originalUnitPrice === "number"
+          ? { originalUnitPrice: item.originalUnitPrice }
+          : {}),
+        ...(item.promotion?.promotionName
+          ? { promotionName: item.promotion.promotionName }
+          : {}),
+        discount: Number(item.discount) || 0,
+        subtotal: Number(item.subtotal) || 0,
+      }));
+
+      const discountLabel =
+        bill.discountAmount > 0
+          ? bill.discountSetting?.type === "percentage" && bill.discountSetting?.value
+            ? `${bill.discountSetting.value}%`
+            : "Discount"
+          : undefined;
+
+      const result = await initiateWhatsAppEReceiptHandoff({
+        saleId: bill.saleId,
+        existingToken: bill.eReceiptToken,
+        shopId: session.shopId,
+        shopName: bill.shopName || session.shopName,
+        branchName: bill.branchName || session.branchName,
+        invoiceNumber: bill.invoiceNumber,
+        createdAt: bill.createdAt,
+        cashierName: bill.cashierName || session.displayName,
+        cashierId: bill.cashierId || session.uid,
+        paymentMethod: bill.paymentMethod || "cash",
+        customerName: bill.customer?.name || "Walk-in Customer",
+        customerPhone: cleanPhone,
+        items: safeItems,
+        itemCount: bill.itemCount || safeItems.reduce((acc, it) => acc + it.quantity, 0),
+        subtotal: Number(bill.subtotal) || 0,
+        promotionSavings: bill.promotionSummary?.totalPromotionDiscount,
+        discountLabel,
+        discountAmount: Number(bill.discountAmount) || 0,
+        taxName: "Tax",
+        taxRateDisplay: Math.round((Number(bill.taxRate) || 0) * 10000) / 100,
+        taxAmount: Number(bill.taxAmount) || 0,
+        grandTotal: Number(bill.grandTotal ?? bill.total) || 0,
+        advancePaidAmount: bill.advancePaidAmount,
+        balanceCollected: bill.balanceCollected,
+        cashReceived: bill.cashReceived,
+        change: bill.change,
+        currency: "LKR",
+        receiptSettings: settingsToUse,
+      });
+
+      setWhatsappLastResult({
+        saleId: bill.saleId,
+        publicReceiptUrl: result.publicReceiptUrl,
+        whatsappUrl: result.whatsappUrl,
+        normalizedPhone: result.normalizedPhone,
+      });
+
+      // Update local bill list immediately so WhatsApp Sent badge appears
+      setShopBills((prev) =>
+        prev.map((s) =>
+          s.saleId === bill.saleId
+            ? {
+                ...s,
+                eReceiptToken: result.token,
+                eReceiptUrl: result.publicReceiptUrl,
+                whatsappHandoffStatus: "handoff_initiated",
+                whatsappHandoffInitiatedAt: result.handoffInitiatedAt,
+                whatsappHandoffCount: (s.whatsappHandoffCount || 0) + 1,
+                whatsappTargetPhone: result.normalizedPhone,
+              }
+            : s
+        )
+      );
+
+      setWhatsappModalBill((prev) =>
+        prev && prev.saleId === bill.saleId
+          ? {
+              ...prev,
+              eReceiptToken: result.token,
+              eReceiptUrl: result.publicReceiptUrl,
+              whatsappHandoffStatus: "handoff_initiated",
+              whatsappTargetPhone: result.normalizedPhone,
+            }
+          : prev
+      );
+
+      // Launch WhatsApp directly (popup with mobile same-tab fallback)
+      const popup = window.open(result.whatsappUrl, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        window.location.href = result.whatsappUrl;
+      }
+
+      showFeedback({
+        kind: "success",
+        message: `WhatsApp opened for ${bill.invoiceNumber}`,
+      });
+    } catch (err: unknown) {
+      setWhatsappError(
+        err instanceof Error ? err.message : "Could not prepare WhatsApp receipt."
+      );
+    } finally {
+      setWhatsappSending(false);
+    }
+  };
+
+  const filteredBills = useMemo(() => {
+    const now = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const sevenDaysMs = now - 7 * 24 * 60 * 60 * 1000;
+    const q = billsSearch.trim().toLowerCase();
+
+    return shopBills.filter((bill) => {
+      if (billsDateFilter === "today" && (bill.createdAt || 0) < todayMs) {
+        return false;
+      }
+      if (billsDateFilter === "7d" && (bill.createdAt || 0) < sevenDaysMs) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (bill.invoiceNumber || "").toLowerCase().includes(q) ||
+        (bill.customer?.name || "").toLowerCase().includes(q) ||
+        (bill.customer?.phone || "").toLowerCase().includes(q) ||
+        (bill.whatsappTargetPhone || "").toLowerCase().includes(q) ||
+        (bill.cashierName || "").toLowerCase().includes(q) ||
+        (bill.paymentMethod || "").toLowerCase().includes(q) ||
+        (bill.items || []).some(
+          (it) =>
+            (it.name || "").toLowerCase().includes(q) ||
+            (it.sku || "").toLowerCase().includes(q)
+        )
+      );
+    });
+  }, [shopBills, billsSearch, billsDateFilter]);
 
   // Send raw barcode directly to the laptop's Add / Edit Product Barcode field
   const sendRawBarcodeToAddProduct = useCallback(
@@ -813,8 +1099,9 @@ export default function MobileScannerPage() {
         itemCount: totals.totalItems,
       });
       setCart([]);
-      // Refresh live branch stock after checkout
+      // Refresh live branch stock & bills list after checkout
       void fetchShopBranchProducts(session);
+      void fetchShopBranchBills(session);
       showFeedback({
         kind: "success",
         message: `Sale completed (${data?.sale?.invoiceNumber || "Saved"})`,
@@ -1062,149 +1349,177 @@ export default function MobileScannerPage() {
         </button>
       </header>
 
-      {/* Camera Viewfinder + Mode Switcher + Live POS Link Status + Manual Barcode Entry */}
+      {/* Mode Switcher + Camera Viewfinder / Live Bridge / Manual Entry */}
       <section className="px-3.5 pt-3 space-y-2.5 shrink-0">
-        {/* Scanner Mode Selector: POS Billing vs Add Barcode (for Add Product Form) */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#11131c] border border-white/[0.08]">
+        {/* 3-Option Mode Selector: POS Billing | Add Barcode | Bills (WhatsApp) */}
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#11131c] border border-white/[0.08]">
           <button
             type="button"
-            onClick={() => handleSelectScannerMode("pos_billing")}
-            className={`h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-              scannerMode === "pos_billing"
+            onClick={() => handleSelectPageTab("pos_billing")}
+            className={`h-9 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              pageTab === "pos_billing"
                 ? "bg-orange-500 text-zinc-950 shadow-sm"
                 : "text-zinc-300 hover:text-white"
             }`}
           >
-            <ShoppingCart className="w-3.5 h-3.5" />
-            <span>POS Billing</span>
+            <ShoppingCart className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">POS Billing</span>
           </button>
           <button
             type="button"
-            onClick={() => handleSelectScannerMode("add_barcode")}
-            className={`h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-              scannerMode === "add_barcode"
+            onClick={() => handleSelectPageTab("add_barcode")}
+            className={`h-9 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              pageTab === "add_barcode"
                 ? "bg-emerald-500 text-zinc-950 shadow-sm"
                 : "text-zinc-300 hover:text-white"
             }`}
           >
-            <ScanBarcode className="w-3.5 h-3.5" />
-            <span>Add Barcode</span>
+            <ScanBarcode className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Add Barcode</span>
           </button>
-        </div>
-
-        {/* Live Computer POS Terminal Bridge Banner */}
-        <div className="px-3 py-2 rounded-xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="relative flex h-2.5 w-2.5 shrink-0">
-              {(scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline && (
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              )}
-              <span
-                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                  (scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline
-                    ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                    : scannerMode === "add_barcode" || sendToPosEnabled
-                    ? "bg-amber-400"
-                    : "bg-zinc-500"
-                }`}
-              />
-            </span>
-            <div className="min-w-0">
-              <div className="text-[11px] font-semibold text-white flex items-center gap-1.5 truncate">
-                <MonitorSmartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span className="truncate">
-                  {scannerMode === "add_barcode"
-                    ? posBridgeOnline
-                      ? "Add Barcode → Laptop Product Form"
-                      : "Connecting to Laptop…"
-                    : sendToPosEnabled
-                    ? posBridgeOnline
-                      ? "Live Linked to POS Billing"
-                      : "Connecting to POS Billing…"
-                    : "POS Live Sync Paused"}
-                </span>
-              </div>
-              {recentBridgeEvents.length > 0 && (
-                <div className="text-[10px] text-zinc-400 truncate">
-                  Last:{" "}
-                  <span className="text-zinc-200 font-medium font-mono">
-                    {recentBridgeEvents[0].kind === "add_barcode"
-                      ? recentBridgeEvents[0].code
-                      : recentBridgeEvents[0].product?.name || recentBridgeEvents[0].code}
-                  </span>{" "}
-                  •{" "}
-                  <span
-                    className={
-                      recentBridgeEvents[0].status === "consumed"
-                        ? "text-emerald-400"
-                        : "text-amber-300"
-                    }
-                  >
-                    {recentBridgeEvents[0].status === "consumed"
-                      ? recentBridgeEvents[0].kind === "add_barcode"
-                        ? "Filled on Laptop"
-                        : "Added on POS"
-                      : recentBridgeEvents[0].kind === "add_barcode"
-                      ? "Open Add Product on Laptop…"
-                      : "Waiting for POS…"}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {scannerMode === "pos_billing" ? (
-            <button
-              type="button"
-              onClick={() => setSendToPosEnabled((v) => !v)}
-              className={`h-7 px-2.5 rounded-lg text-[10px] font-bold border shrink-0 cursor-pointer transition-colors ${
-                sendToPosEnabled
-                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
-                  : "bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white"
-              }`}
-            >
-              {sendToPosEnabled ? "Auto-Send ON" : "Auto-Send OFF"}
-            </button>
-          ) : (
-            <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold shrink-0">
-              Fill Mode
-            </span>
-          )}
-        </div>
-
-        <CameraBarcodeScanner
-          onScan={lookupAndAddBarcode}
-          isLookingUp={isLookingUp}
-        />
-
-        {/* Manual Barcode Fallback Input */}
-        <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
-          <div className="relative flex-1">
-            <Keyboard className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={manualCode}
-              onChange={(e) => setManualCode(e.target.value)}
-              placeholder={
-                scannerMode === "add_barcode"
-                  ? "Or type barcode to fill on laptop…"
-                  : "Or type barcode / SKU…"
-              }
-              className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
-            />
-          </div>
           <button
-            type="submit"
-            disabled={isLookingUp || !manualCode.trim()}
-            className={`h-10 px-4 rounded-xl disabled:opacity-40 border text-xs font-semibold cursor-pointer ${
-              scannerMode === "add_barcode"
-                ? "bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-zinc-950 font-bold"
-                : "bg-white/[0.08] hover:bg-white/[0.14] border-white/10 text-white"
+            type="button"
+            onClick={() => handleSelectPageTab("bills")}
+            className={`h-9 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              pageTab === "bills"
+                ? "bg-[#25D366] text-zinc-950 shadow-sm"
+                : "text-zinc-300 hover:text-white"
             }`}
           >
-            {scannerMode === "add_barcode" ? "Send" : "Add"}
+            <Receipt className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Bills</span>
+            {shopBills.length > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[9px] font-mono ${
+                  pageTab === "bills"
+                    ? "bg-black/20 text-zinc-950 font-bold"
+                    : "bg-white/[0.08] text-zinc-300"
+                }`}
+              >
+                {shopBills.length}
+              </span>
+            )}
           </button>
-        </form>
+        </div>
+
+        {/* Camera & Live POS Bridge only shown in POS Billing and Add Barcode modes */}
+        {pageTab !== "bills" && (
+          <>
+            {/* Live Computer POS Terminal Bridge Banner */}
+            <div className="px-3 py-2 rounded-xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="relative flex h-2.5 w-2.5 shrink-0">
+                  {(scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                      (scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline
+                        ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                        : scannerMode === "add_barcode" || sendToPosEnabled
+                        ? "bg-amber-400"
+                        : "bg-zinc-500"
+                    }`}
+                  />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-white flex items-center gap-1.5 truncate">
+                    <MonitorSmartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="truncate">
+                      {scannerMode === "add_barcode"
+                        ? posBridgeOnline
+                          ? "Add Barcode → Laptop Product Form"
+                          : "Connecting to Laptop…"
+                        : sendToPosEnabled
+                        ? posBridgeOnline
+                          ? "Live Linked to POS Billing"
+                          : "Connecting to POS Billing…"
+                        : "POS Live Sync Paused"}
+                    </span>
+                  </div>
+                  {recentBridgeEvents.length > 0 && (
+                    <div className="text-[10px] text-zinc-400 truncate">
+                      Last:{" "}
+                      <span className="text-zinc-200 font-medium font-mono">
+                        {recentBridgeEvents[0].kind === "add_barcode"
+                          ? recentBridgeEvents[0].code
+                          : recentBridgeEvents[0].product?.name || recentBridgeEvents[0].code}
+                      </span>{" "}
+                      •{" "}
+                      <span
+                        className={
+                          recentBridgeEvents[0].status === "consumed"
+                            ? "text-emerald-400"
+                            : "text-amber-300"
+                        }
+                      >
+                        {recentBridgeEvents[0].status === "consumed"
+                          ? recentBridgeEvents[0].kind === "add_barcode"
+                            ? "Filled on Laptop"
+                            : "Added on POS"
+                          : recentBridgeEvents[0].kind === "add_barcode"
+                          ? "Open Add Product on Laptop…"
+                          : "Waiting for POS…"}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {scannerMode === "pos_billing" ? (
+                <button
+                  type="button"
+                  onClick={() => setSendToPosEnabled((v) => !v)}
+                  className={`h-7 px-2.5 rounded-lg text-[10px] font-bold border shrink-0 cursor-pointer transition-colors ${
+                    sendToPosEnabled
+                      ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+                      : "bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white"
+                  }`}
+                >
+                  {sendToPosEnabled ? "Auto-Send ON" : "Auto-Send OFF"}
+                </button>
+              ) : (
+                <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold shrink-0">
+                  Fill Mode
+                </span>
+              )}
+            </div>
+
+            <CameraBarcodeScanner
+              onScan={lookupAndAddBarcode}
+              isLookingUp={isLookingUp}
+            />
+
+            {/* Manual Barcode Fallback Input */}
+            <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Keyboard className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={manualCode}
+                  onChange={(e) => setManualCode(e.target.value)}
+                  placeholder={
+                    scannerMode === "add_barcode"
+                      ? "Or type barcode to fill on laptop…"
+                      : "Or type barcode / SKU…"
+                  }
+                  className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLookingUp || !manualCode.trim()}
+                className={`h-10 px-4 rounded-xl disabled:opacity-40 border text-xs font-semibold cursor-pointer ${
+                  scannerMode === "add_barcode"
+                    ? "bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-zinc-950 font-bold"
+                    : "bg-white/[0.08] hover:bg-white/[0.14] border-white/10 text-white"
+                }`}
+              >
+                {scannerMode === "add_barcode" ? "Send" : "Add"}
+              </button>
+            </form>
+          </>
+        )}
 
         {/* Live Scan Feedback Toast */}
         {feedback && (
@@ -1263,8 +1578,250 @@ export default function MobileScannerPage() {
         )}
       </section>
 
-      {/* Bottom Area: Add Barcode History OR Scanned Cart & Live Shop Branch Products */}
-      {scannerMode === "add_barcode" ? (
+      {/* Bottom Area: Bills & WhatsApp OR Add Barcode History OR Scanned Cart & Live Products */}
+      {pageTab === "bills" ? (
+        <section className="flex-1 px-3.5 py-3 space-y-2.5 overflow-y-auto pb-8">
+          {/* Search + Refresh Bar */}
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={billsSearch}
+                onChange={(e) => setBillsSearch(e.target.value)}
+                placeholder="Search invoice #, customer, phone, item…"
+                className="w-full h-9 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25D366]"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={loadingBills}
+              onClick={() => void fetchShopBranchBills(session)}
+              aria-label="Refresh bills"
+              className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingBills ? "animate-spin" : ""}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {/* Date Filter Chips + Total Count */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { id: "all", label: "All Bills" },
+                  { id: "today", label: "Today" },
+                  { id: "7d", label: "7 Days" },
+                ] as const
+              ).map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setBillsDateFilter(chip.id)}
+                  className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                    billsDateFilter === chip.id
+                      ? "bg-[#25D366]/20 border-[#25D366]/50 text-emerald-200"
+                      : "bg-white/[0.04] border-white/10 text-zinc-400 hover:text-white"
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {filteredBills.length} {filteredBills.length === 1 ? "bill" : "bills"}
+            </span>
+          </div>
+
+          {billsError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{billsError}</span>
+            </div>
+          )}
+
+          {loadingBills && shopBills.length === 0 ? (
+            <div className="py-12 rounded-2xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center gap-2">
+              <div className="w-6 h-6 rounded-full border-2 border-[#25D366]/30 border-t-[#25D366] animate-spin" />
+              <p className="text-xs text-zinc-400">
+                Loading bills for {session.shopId} ({session.branchName})…
+              </p>
+            </div>
+          ) : filteredBills.length === 0 ? (
+            <div className="py-10 rounded-2xl bg-white/[0.02] border border-white/[0.06] text-center px-4 space-y-1.5">
+              <Receipt className="w-7 h-7 text-zinc-600 mx-auto" />
+              <p className="text-xs font-semibold text-zinc-300">No bills found</p>
+              <p className="text-[11px] text-zinc-500">
+                {shopBills.length === 0
+                  ? `Completed POS bills for ${session.branchName} will appear here.`
+                  : "Try clearing the search or switching the date filter."}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredBills.map((bill) => {
+                const isExpanded = expandedBillId === bill.saleId;
+                const billTotal = Number(bill.grandTotal ?? bill.total ?? 0);
+                const billDate = bill.createdAt
+                  ? new Date(bill.createdAt).toLocaleString("en-US", {
+                      month: "short",
+                      day: "2-digit",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })
+                  : "";
+                const customerLabel = bill.customer?.name || "Walk-in Customer";
+                const phoneDisplay = bill.whatsappTargetPhone || bill.customer?.phone || "";
+                const isWaSent = bill.whatsappHandoffStatus === "handoff_initiated";
+
+                return (
+                  <div
+                    key={bill.saleId}
+                    className="p-3.5 rounded-2xl bg-[#11131c] border border-white/[0.08] space-y-2.5"
+                  >
+                    {/* Header Row: Invoice # + Status + Total */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-mono font-bold text-white">
+                            {bill.invoiceNumber || bill.saleId}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] font-semibold uppercase text-zinc-300">
+                            {bill.paymentMethod || "cash"}
+                          </span>
+                          {isWaSent && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#25D366]/15 border border-[#25D366]/35 text-[10px] font-semibold text-emerald-300">
+                              WhatsApp Sent
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                          <span>{billDate}</span>
+                          <span>•</span>
+                          <span className="text-zinc-300">{customerLabel}</span>
+                          {phoneDisplay && (
+                            <>
+                              <span>•</span>
+                              <span className="font-mono text-zinc-400">{phoneDisplay}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <div className="text-sm font-mono font-black text-emerald-300">
+                          LKR{" "}
+                          {billTotal.toLocaleString("en-US", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                        <div className="text-[10px] text-zinc-500">
+                          {bill.itemCount || bill.items?.length || 0}{" "}
+                          {(bill.itemCount || bill.items?.length || 0) === 1 ? "item" : "items"} •{" "}
+                          {bill.cashierName || "Cashier"}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Expanded Bill Line Items */}
+                    {isExpanded && (
+                      <div className="pt-2 border-t border-white/[0.07] space-y-1.5">
+                        {(bill.items || []).map((item, idx) => (
+                          <div
+                            key={`${bill.saleId}_${idx}`}
+                            className="flex items-start justify-between gap-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-zinc-200 font-medium truncate">
+                                {item.name}
+                              </div>
+                              <div className="text-[10px] text-zinc-500 font-mono">
+                                {item.quantity} × LKR{" "}
+                                {Number(item.unitPrice || 0).toLocaleString("en-US", {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                                {item.variant ? ` • ${item.variant}` : ""}
+                              </div>
+                            </div>
+                            <span className="font-mono text-zinc-200 shrink-0">
+                              LKR{" "}
+                              {Number(item.subtotal || 0).toLocaleString("en-US", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                          </div>
+                        ))}
+                        {bill.discountAmount > 0 && (
+                          <div className="flex justify-between text-[11px] text-amber-300 pt-1 border-t border-white/[0.05]">
+                            <span>Discount</span>
+                            <span className="font-mono">
+                              - LKR{" "}
+                              {Number(bill.discountAmount).toLocaleString("en-US", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                          </div>
+                        )}
+                        {bill.taxAmount > 0 && (
+                          <div className="flex justify-between text-[11px] text-zinc-400">
+                            <span>Tax</span>
+                            <span className="font-mono">
+                              LKR{" "}
+                              {Number(bill.taxAmount).toLocaleString("en-US", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Action Row: View Items + Send WhatsApp Receipt */}
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedBillId((prev) =>
+                            prev === bill.saleId ? null : bill.saleId
+                          )
+                        }
+                        className="h-9 px-3 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[11px] font-semibold text-zinc-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        {isExpanded ? (
+                          <>
+                            <ChevronUp className="w-3.5 h-3.5" />
+                            <span>Hide Items</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="w-3.5 h-3.5" />
+                            <span>View Items</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openWhatsAppReceiptModal(bill)}
+                        className="h-9 px-3.5 rounded-xl bg-[#25D366] hover:bg-[#22c35e] text-zinc-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer active:scale-[0.98] transition-transform"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>{isWaSent ? "Resend WhatsApp" : "Send via WhatsApp"}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : pageTab === "add_barcode" ? (
         <section className="flex-1 px-3.5 py-3 space-y-2.5 overflow-y-auto pb-8">
           <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1">
             <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
@@ -1614,7 +2171,7 @@ export default function MobileScannerPage() {
       )}
 
       {/* Sticky Bottom Total & Checkout Bar (POS Billing Mode Only) */}
-      {scannerMode === "pos_billing" && (
+      {pageTab === "pos_billing" && (
       <footer className="fixed bottom-0 left-0 right-0 z-30 bg-[#0b0d15]/95 backdrop-blur-xl border-t border-white/10">
         <div className="max-w-lg mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div>
@@ -1641,6 +2198,121 @@ export default function MobileScannerPage() {
           </button>
         </div>
       </footer>
+      )}
+
+      {/* WhatsApp Receipt Send Modal */}
+      {whatsappModalBill && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3">
+          <div className="w-full max-w-md rounded-2xl bg-[#11131c] border border-white/15 p-4 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-sm font-bold text-white">
+                  <MessageCircle className="w-4 h-4 text-[#25D366]" />
+                  <span>Send Bill Receipt via WhatsApp</span>
+                </div>
+                <p className="text-[11px] text-zinc-400 mt-0.5 font-mono">
+                  {whatsappModalBill.invoiceNumber} • LKR{" "}
+                  {Number(
+                    whatsappModalBill.grandTotal ?? whatsappModalBill.total ?? 0
+                  ).toLocaleString("en-US", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWhatsappModalBill(null)}
+                aria-label="Close WhatsApp modal"
+                className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {whatsappError && (
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{whatsappError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSendBillViaWhatsApp} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="wa-customer-phone"
+                  className="block text-xs font-semibold text-zinc-300 mb-1.5"
+                >
+                  Customer WhatsApp Number
+                </label>
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="wa-customer-phone"
+                    type="tel"
+                    inputMode="tel"
+                    required
+                    value={whatsappPhoneInput}
+                    onChange={(e) => setWhatsappPhoneInput(e.target.value)}
+                    placeholder="e.g. 0771234567 or +94771234567"
+                    className="w-full h-11 pl-10 pr-3 rounded-xl bg-[#090b12] border border-white/15 text-sm font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25D366]"
+                  />
+                </div>
+                <p className="text-[10px] text-zinc-500 mt-1">
+                  Local Sri Lankan numbers (077…) are automatically formatted to +94.
+                </p>
+              </div>
+
+              <button
+                type="submit"
+                disabled={whatsappSending || !whatsappPhoneInput.trim()}
+                className="w-full h-11 rounded-xl bg-[#25D366] hover:bg-[#22c35e] disabled:opacity-50 text-zinc-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Send className="w-4 h-4" />
+                <span>
+                  {whatsappSending ? "Preparing Receipt…" : "Open WhatsApp & Send Receipt"}
+                </span>
+              </button>
+            </form>
+
+            {whatsappLastResult?.publicReceiptUrl && (
+              <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                <div className="text-[10px] text-zinc-400">Digital Receipt Link</div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    readOnly
+                    value={whatsappLastResult.publicReceiptUrl}
+                    className="flex-1 h-9 px-2.5 rounded-lg bg-[#090b12] border border-white/10 text-[11px] font-mono text-zinc-300"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(
+                        whatsappLastResult.publicReceiptUrl
+                      );
+                      setCopiedReceiptLink(true);
+                      setTimeout(() => setCopiedReceiptLink(false), 2000);
+                    }}
+                    className="h-9 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] border border-white/10 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    {copiedReceiptLink ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </main>
   );

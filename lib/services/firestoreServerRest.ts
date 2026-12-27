@@ -13,6 +13,7 @@
 import type { Shop } from "../types/shop";
 import type { ShopUser, ShopSession } from "../types/user";
 import type { ProductVariant } from "../types/catalog";
+import type { SaleRecord } from "../types/sale";
 import { getAuthorizedBranchIdsForUser, isShopAdmin } from "../rbac/permissions";
 import {
   barcodeCodesMatch,
@@ -830,4 +831,149 @@ export async function lookupShopProductByBarcodeServer(
   }
 
   return null;
+}
+
+// ============================================================================
+// SERVER-SIDE SHOP & BRANCH SALES / BILLS READER (ADMIN SDK / STATELESS REST)
+// ============================================================================
+
+async function queryRootSalesByShopRest(
+  shopId: string
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const projectId = getProjectId();
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/(default)/documents:runQuery`;
+  const res = await fetch(url, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "sales" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "shopId" },
+            op: "EQUAL",
+            value: { stringValue: shopId },
+          },
+        },
+        limit: 500,
+      },
+    }),
+  });
+  if (!res.ok) return [];
+  const rows = (await res.json()) as Array<{ document?: FirestoreRestDocument }>;
+  const out: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (const row of rows || []) {
+    if (!row.document) continue;
+    out.push({
+      id: extractDocId(row.document.name),
+      data: decodeFirestoreFields(row.document.fields),
+    });
+  }
+  return out;
+}
+
+/**
+ * Lists real POS sales/bills strictly scoped to `shopId` (and optionally `branchId`).
+ * Reads from both root `sales` (`where shopId == shopId`) and `shops/{shopId}/sales`,
+ * deduplicating by `saleId` and sorting newest-first.
+ */
+export async function listShopBranchSalesServer(
+  shopId: string,
+  branchId?: string,
+  limitCount = 200
+): Promise<SaleRecord[]> {
+  const normShopId = (shopId || "").trim().toUpperCase();
+  if (!normShopId) return [];
+
+  const isAllBranches = !branchId || branchId.trim() === "" || branchId.trim() === "ALL";
+  const normBranchId = normalizeBranchIdValue(branchId);
+  const merged = new Map<string, SaleRecord>();
+
+  const ingestRecord = (docId: string, raw: Record<string, unknown>) => {
+    const docShopId = raw.shopId ? String(raw.shopId).trim().toUpperCase() : normShopId;
+    if (docShopId !== normShopId) return;
+
+    const saleId = String(raw.saleId || docId || "").trim();
+    if (!saleId || merged.has(saleId)) return;
+
+    const rec = {
+      ...(raw as unknown as SaleRecord),
+      saleId,
+      shopId: normShopId,
+      branchId: normalizeBranchIdValue(raw.branchId),
+      items: Array.isArray(raw.items) ? (raw.items as SaleRecord["items"]) : [],
+      createdAt: Number(raw.createdAt || 0) || Date.now(),
+      grandTotal: Number(raw.grandTotal ?? raw.total ?? 0) || 0,
+      total: Number(raw.total ?? raw.grandTotal ?? 0) || 0,
+      subtotal: Number(raw.subtotal ?? 0) || 0,
+      discountAmount: Number(raw.discountAmount ?? 0) || 0,
+      taxRate: Number(raw.taxRate ?? 0) || 0,
+      taxAmount: Number(raw.taxAmount ?? 0) || 0,
+      itemCount:
+        Number(raw.itemCount ?? 0) ||
+        (Array.isArray(raw.items)
+          ? (raw.items as Array<{ quantity?: number }>).reduce(
+              (acc, it) => acc + (Number(it?.quantity) || 0),
+              0
+            )
+          : 0),
+    } as SaleRecord;
+
+    merged.set(saleId, rec);
+  };
+
+  if (hasAdminEnvVars()) {
+    try {
+      const { getAdminDb } = await import("../firebaseAdmin");
+      const adminDb = getAdminDb();
+      if (adminDb) {
+        const [rootSnap, shopSnap] = await Promise.all([
+          adminDb
+            .collection("sales")
+            .where("shopId", "==", normShopId)
+            .get()
+            .catch(() => null),
+          adminDb
+            .collection("shops")
+            .doc(normShopId)
+            .collection("sales")
+            .get()
+            .catch(() => null),
+        ]);
+
+        rootSnap?.docs.forEach((d) =>
+          ingestRecord(d.id, d.data() as Record<string, unknown>)
+        );
+        shopSnap?.docs.forEach((d) =>
+          ingestRecord(d.id, d.data() as Record<string, unknown>)
+        );
+      }
+    } catch (err) {
+      console.warn("[SalesServer] Admin SDK fallback to REST:", err);
+    }
+  }
+
+  if (merged.size === 0) {
+    const [rootDocs, shopDocs] = await Promise.all([
+      queryRootSalesByShopRest(normShopId).catch(() => []),
+      listCollectionDocsRest(`shops/${encodeURIComponent(normShopId)}/sales`).catch(
+        () => []
+      ),
+    ]);
+    for (const d of rootDocs) ingestRecord(d.id, d.data);
+    for (const d of shopDocs) ingestRecord(d.id, d.data);
+  }
+
+  let sales = Array.from(merged.values());
+  if (!isAllBranches) {
+    sales = sales.filter(
+      (s) => normalizeBranchIdValue(s.branchId) === normBranchId
+    );
+  }
+
+  sales.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return limitCount > 0 ? sales.slice(0, limitCount) : sales;
 }

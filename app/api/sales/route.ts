@@ -12,10 +12,90 @@
 import { NextRequest, NextResponse } from "next/server";
 import { resolveRequestActor, ApiAuthError } from "@/lib/auth/requestAuth";
 import {
+  SHOP_SESSION_COOKIE_NAME,
+  verifyShopServerSessionToken,
+} from "@/lib/auth/serverSession";
+import {
   completeSaleWithServerStockValidation,
   StockShortageError,
 } from "@/lib/services/saleServerService";
+import { listShopBranchSalesServer } from "@/lib/services/firestoreServerRest";
 import type { CreateSaleInput } from "@/lib/types/sale";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function hasFirebaseAdminEnv(): boolean {
+  return Boolean(
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY?.trim() ||
+      (process.env.FIREBASE_PROJECT_ID?.trim() &&
+        process.env.FIREBASE_CLIENT_EMAIL?.trim() &&
+        process.env.FIREBASE_PRIVATE_KEY?.trim())
+  );
+}
+
+/**
+ * GET /api/sales[?branchId=<branchId>&limit=<number>]
+ * Lists real POS bills strictly scoped to the authenticated user's shopId & branch.
+ */
+export async function GET(request: NextRequest) {
+  const authHeader = request.headers.get("authorization");
+  const cookieToken = request.cookies.get(SHOP_SESSION_COOKIE_NAME)?.value;
+  const cookieSession = await verifyShopServerSessionToken(cookieToken);
+
+  let shopId = "";
+  let defaultBranchId = "main";
+
+  if (authHeader && hasFirebaseAdminEnv()) {
+    const { verifyFirebaseBearerToken } = await import("@/lib/firebaseAdmin");
+    const bearer = await verifyFirebaseBearerToken(authHeader);
+    if (bearer.decoded) {
+      const claims = bearer.decoded as Record<string, unknown>;
+      shopId = String(claims.shopId || cookieSession?.shopId || "")
+        .trim()
+        .toUpperCase();
+      defaultBranchId = String(
+        claims.branchId || cookieSession?.branchId || "main"
+      ).trim();
+    }
+  }
+
+  if (!shopId && cookieSession && cookieSession.realm === "SHOP_USER" && cookieSession.shopId) {
+    shopId = cookieSession.shopId.trim().toUpperCase();
+    defaultBranchId = cookieSession.branchId || "main";
+  }
+
+  if (!shopId) {
+    return NextResponse.json(
+      { error: "Authentication required. Please sign in to view bills." },
+      { status: 401 }
+    );
+  }
+
+  const requestedBranch = request.nextUrl.searchParams.get("branchId")?.trim();
+  const effectiveBranchId = requestedBranch || defaultBranchId || "main";
+  const rawLimit = Number(request.nextUrl.searchParams.get("limit") || 200);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 200;
+
+  try {
+    const sales = await listShopBranchSalesServer(shopId, effectiveBranchId, limit);
+    return NextResponse.json(
+      {
+        shopId,
+        branchId: effectiveBranchId,
+        totalCount: sales.length,
+        sales,
+      },
+      { status: 200, headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err: unknown) {
+    console.error("[API GET /api/sales] Error:", err);
+    return NextResponse.json(
+      { error: "Unable to load bills right now. Please try again." },
+      { status: 500 }
+    );
+  }
+}
 
 export async function POST(request: NextRequest) {
   try {
