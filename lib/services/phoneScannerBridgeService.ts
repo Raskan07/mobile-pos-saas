@@ -25,6 +25,7 @@ import type { ScannedProductDTO } from "../scanner/barcodeScannerHelpers";
 import {
   normalizeBridgeBranchId,
   type PhoneScanEventRecord,
+  type PhoneScannerMode,
   type PhoneScannerSessionRecord,
 } from "../scanner/phoneBridgeHelpers";
 
@@ -87,6 +88,7 @@ export interface RegisterPhoneScannerInput {
   username: string;
   displayName: string;
   role: string;
+  mode?: PhoneScannerMode;
 }
 
 export async function upsertPhoneScannerSession(
@@ -106,6 +108,7 @@ export async function upsertPhoneScannerSession(
     displayName: input.displayName || input.username,
     role: input.role || "cashier",
     deviceLabel: detectMobileDeviceLabel(),
+    mode: input.mode || "pos_billing",
     status: "active",
     connectedAt: now,
     lastHeartbeat: now,
@@ -121,7 +124,8 @@ export async function heartbeatPhoneScannerSession(
   shopId: string,
   sessionId: string,
   branchId?: string,
-  branchName?: string
+  branchName?: string,
+  mode?: PhoneScannerMode
 ): Promise<void> {
   const normShopId = normalizeShopId(shopId);
   if (!normShopId || !sessionId) return;
@@ -135,6 +139,7 @@ export async function heartbeatPhoneScannerSession(
   };
   if (branchId) payload.branchId = normalizeBridgeBranchId(branchId);
   if (branchName) payload.branchName = branchName;
+  if (mode) payload.mode = mode;
   await setDoc(ref, payload, { merge: true });
 }
 
@@ -181,6 +186,7 @@ export async function publishPhoneScanEvent(
 
   const eventDoc: PhoneScanEventRecord = {
     eventId,
+    kind: "pos_billing",
     shopId: normShopId,
     branchId: normBranchId,
     branchName: input.branchName || "Main Branch",
@@ -205,10 +211,76 @@ export async function publishPhoneScanEvent(
       {
         shopId: normShopId,
         branchId: normBranchId,
+        mode: "pos_billing",
         status: "active",
         lastHeartbeat: now,
         updatedAt: now,
         lastScannedProductName: input.product.name,
+        lastScanAt: now,
+      },
+      { merge: true }
+    ).catch(() => {}),
+  ]);
+
+  return eventDoc;
+}
+
+export interface PublishPhoneBarcodeFillInput {
+  shopId: string;
+  branchId: string;
+  branchName: string;
+  sessionId: string;
+  scannedByUserId: string;
+  scannedByUsername: string;
+  scannedByDisplayName: string;
+  code: string;
+}
+
+/**
+ * Streams a raw scanned barcode directly to the laptop's Add / Edit Product modal
+ * to auto-fill its Barcode input field (no existing product lookup required).
+ */
+export async function publishPhoneBarcodeFillEvent(
+  input: PublishPhoneBarcodeFillInput
+): Promise<PhoneScanEventRecord> {
+  const normShopId = normalizeShopId(input.shopId);
+  const cleanCode = (input.code || "").trim();
+  const now = Date.now();
+  const rand = Math.random().toString(36).slice(2, 8);
+  const eventId = `bar_${now}_${rand}`;
+  const normBranchId = normalizeBridgeBranchId(input.branchId);
+
+  const eventDoc: PhoneScanEventRecord = {
+    eventId,
+    kind: "add_barcode",
+    shopId: normShopId,
+    branchId: normBranchId,
+    branchName: input.branchName || "Main Branch",
+    sessionId: input.sessionId,
+    scannedByUserId: input.scannedByUserId,
+    scannedByUsername: input.scannedByUsername,
+    scannedByDisplayName: input.scannedByDisplayName || input.scannedByUsername,
+    code: cleanCode,
+    quantity: 1,
+    status: "pending",
+    createdAt: now,
+  };
+
+  const eventRef = doc(db, "shops", normShopId, SCANNER_EVENTS_SUBCOLLECTION, eventId);
+  const sessionRef = doc(db, "shops", normShopId, SCANNER_SESSIONS_SUBCOLLECTION, input.sessionId);
+
+  await Promise.all([
+    setDoc(eventRef, stripUndefinedDeep(eventDoc)),
+    setDoc(
+      sessionRef,
+      {
+        shopId: normShopId,
+        branchId: normBranchId,
+        mode: "add_barcode",
+        status: "active",
+        lastHeartbeat: now,
+        updatedAt: now,
+        lastScannedProductName: `Barcode: ${cleanCode}`,
         lastScanAt: now,
       },
       { merge: true }

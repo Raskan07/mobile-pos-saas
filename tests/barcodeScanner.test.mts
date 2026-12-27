@@ -232,4 +232,35 @@ test("shouldProcessPhoneScanEvent filters branch, dedupes processed IDs, and ign
     ),
     false
   );
+
+  // Add Barcode mode event (raw code without existing product):
+  // - rejected by POS billing listener ("pos_billing")
+  // - accepted by Add Product form listener ("add_barcode")
+  const addBarcodeEvent: PhoneScanEventRecord = {
+    eventId: "bar_live_1",
+    kind: "add_barcode",
+    shopId: "SHP-4413",
+    branchId: "main",
+    branchName: "Main Branch",
+    sessionId: "phone_u1_a",
+    scannedByUserId: "u1",
+    scannedByUsername: "safrath",
+    scannedByDisplayName: "Safrath",
+    code: "4901234567890",
+    quantity: 1,
+    status: "pending",
+    createdAt: 2_006_000,
+  };
+  assert.equal(
+    shouldProcessPhoneScanEvent(addBarcodeEvent, "main", terminalStartedAt, processed, now, "pos_billing"),
+    false
+  );
+  assert.equal(
+    shouldProcessPhoneScanEvent(addBarcodeEvent, "main", terminalStartedAt, processed, now, "add_barcode"),
+    true
+  );
+  assert.equal(
+    shouldProcessPhoneScanEvent(baseEvent, "main", terminalStartedAt, processed, now, "add_barcode"),
+    false
+  );
 });

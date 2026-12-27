@@ -12,6 +12,8 @@ export const PHONE_SCANNER_ACTIVE_TTL_MS = 45_000;
 export const PHONE_SCAN_EVENT_MAX_AGE_MS = 120_000;
 export const PHONE_SCAN_CLOCK_SKEW_TOLERANCE_MS = 15_000;
 
+export type PhoneScannerMode = "pos_billing" | "add_barcode";
+
 export interface PhoneScannerSessionRecord {
   sessionId: string;
   shopId: string;
@@ -22,6 +24,7 @@ export interface PhoneScannerSessionRecord {
   displayName: string;
   role: string;
   deviceLabel: string;
+  mode?: PhoneScannerMode;
   status: "active" | "offline";
   connectedAt: number;
   lastHeartbeat: number;
@@ -32,6 +35,8 @@ export interface PhoneScannerSessionRecord {
 
 export interface PhoneScanEventRecord {
   eventId: string;
+  /** "pos_billing" adds product to POS cart; "add_barcode" fills the Add/Edit Product barcode input */
+  kind?: PhoneScannerMode;
   shopId: string;
   branchId: string;
   branchName: string;
@@ -40,7 +45,7 @@ export interface PhoneScanEventRecord {
   scannedByUsername: string;
   scannedByDisplayName: string;
   code: string;
-  product: ScannedProductDTO;
+  product?: ScannedProductDTO;
   quantity: number;
   status: "pending" | "consumed";
   createdAt: number;
@@ -92,19 +97,26 @@ export function filterActivePhoneScannersForBranch(
 }
 
 /**
- * Determines whether an incoming phone scan event should be claimed and added
- * to the POS terminal's Current Bill.
+ * Determines whether an incoming phone scan event should be claimed and processed
+ * by the target listener (`"pos_billing"` for POS cart or `"add_barcode"` for Add Product form).
  */
 export function shouldProcessPhoneScanEvent(
   event: PhoneScanEventRecord,
   activeBranchId: string,
   terminalStartedAt: number,
   processedIds: ReadonlySet<string>,
-  now: number = Date.now()
+  now: number = Date.now(),
+  expectedKind: PhoneScannerMode = "pos_billing"
 ): boolean {
   if (!event || !event.eventId) return false;
   if (event.status !== "pending") return false;
   if (processedIds.has(event.eventId)) return false;
+
+  const eventKind: PhoneScannerMode = event.kind || "pos_billing";
+  if (eventKind !== expectedKind) return false;
+
+  if (expectedKind === "pos_billing" && !event.product) return false;
+  if (expectedKind === "add_barcode" && !(event.code || "").trim()) return false;
 
   const isAll = (activeBranchId || "").trim() === "ALL";
   if (!isAll) {
@@ -116,7 +128,7 @@ export function shouldProcessPhoneScanEvent(
   const createdAt = Number(event.createdAt || 0);
   if (!Number.isFinite(createdAt) || createdAt <= 0) return false;
 
-  // Ignore historical events created before this POS terminal opened (allowing minor clock skew)
+  // Ignore historical events created before this screen opened (allowing minor clock skew)
   if (createdAt < terminalStartedAt - PHONE_SCAN_CLOCK_SKEW_TOLERANCE_MS) {
     return false;
   }

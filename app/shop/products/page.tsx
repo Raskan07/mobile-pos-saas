@@ -72,6 +72,17 @@ import {
   generateUniqueSKU,
   generateUniqueBarcode,
 } from "@/lib/services/catalogService";
+import {
+  filterActivePhoneScannersForBranch,
+  shouldProcessPhoneScanEvent,
+  type PhoneScanEventRecord,
+  type PhoneScannerSessionRecord,
+} from "@/lib/scanner/phoneBridgeHelpers";
+import {
+  consumePhoneScanEvent,
+  subscribeToPendingPhoneScanEvents,
+  subscribeToPhoneScannerSessions,
+} from "@/lib/services/phoneScannerBridgeService";
 
 const CATEGORY_ICONS = [
   { id: "Smartphone", icon: Smartphone },
@@ -2465,6 +2476,7 @@ export default function ProductsCatalogPage() {
       {isAddProductOpen && selectedCategory && (
         <AddProductModal
           shopId={shop.shopId}
+          branchId={activeBranchId}
           auditUser={auditUser}
           category={selectedCategory}
           subcategory={selectedSubcategory}
@@ -2492,6 +2504,7 @@ export default function ProductsCatalogPage() {
       {isQuickProductOpen && (
         <AddProductModal
           shopId={shop.shopId}
+          branchId={activeBranchId}
           auditUser={auditUser}
           isQuickProduct
           brands={brands}
@@ -2522,6 +2535,7 @@ export default function ProductsCatalogPage() {
       {editingProduct && (
         <AddProductModal
           shopId={shop.shopId}
+          branchId={activeBranchId}
           auditUser={auditUser}
           initialProduct={editingProduct}
           availableSubcategories={subcategories.filter((s) => s.categoryId === editingProduct.categoryId)}
@@ -2796,6 +2810,7 @@ function AddSubcategoryModal({
 // =============================================================================
 function AddProductModal({
   shopId,
+  branchId = "main",
   auditUser,
   category,
   subcategory,
@@ -2810,6 +2825,7 @@ function AddProductModal({
   onSubmit,
 }: {
   shopId: string;
+  branchId?: string;
   auditUser: AuditUser;
   category?: Category | null;
   subcategory?: Subcategory | null;
@@ -2879,6 +2895,123 @@ function AddProductModal({
   );
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Real-Time Phone Camera Barcode Fill Listener ("Add Barcode" mode on /scan)
+  const [phoneSessions, setPhoneSessions] = useState<PhoneScannerSessionRecord[]>([]);
+  const [phoneClockMs, setPhoneClockMs] = useState<number>(() => Date.now());
+  const [focusedVariantBarcodeId, setFocusedVariantBarcodeId] = useState<string | null>(null);
+  const [barcodeFlashTarget, setBarcodeFlashTarget] = useState<string | null>(null);
+  const [lastPhoneFillNote, setLastPhoneFillNote] = useState<string | null>(null);
+  const modalOpenedAtRef = useRef<number>(Date.now());
+  const processedFillIdsRef = useRef<Set<string>>(new Set());
+  const focusedVariantBarcodeIdRef = useRef<string | null>(null);
+  focusedVariantBarcodeIdRef.current = focusedVariantBarcodeId;
+
+  const activePhoneScanners = useMemo(
+    () => filterActivePhoneScannersForBranch(phoneSessions, branchId, phoneClockMs),
+    [phoneSessions, branchId, phoneClockMs]
+  );
+
+  const primaryAddBarcodePhone = useMemo(() => {
+    return (
+      activePhoneScanners.find((p) => p.mode === "add_barcode") ||
+      activePhoneScanners[0] ||
+      null
+    );
+  }, [activePhoneScanners]);
+
+  useEffect(() => {
+    if (!shopId) return;
+    const unsubSessions = subscribeToPhoneScannerSessions(shopId, setPhoneSessions);
+    const tick = setInterval(() => setPhoneClockMs(Date.now()), 10_000);
+
+    const playFillChime = () => {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(1174.66, ctx.currentTime);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.13);
+        setTimeout(() => {
+          void ctx.close().catch(() => {});
+        }, 220);
+      } catch {
+        // ignore audio autoplay restriction
+      }
+    };
+
+    const unsubEvents = subscribeToPendingPhoneScanEvents(
+      shopId,
+      (pendingEvents: PhoneScanEventRecord[]) => {
+        for (const evt of pendingEvents) {
+          if (
+            !shouldProcessPhoneScanEvent(
+              evt,
+              branchId,
+              modalOpenedAtRef.current,
+              processedFillIdsRef.current,
+              Date.now(),
+              "add_barcode"
+            )
+          ) {
+            continue;
+          }
+
+          processedFillIdsRef.current.add(evt.eventId);
+          void (async () => {
+            const claimed = await consumePhoneScanEvent(
+              shopId,
+              evt.eventId,
+              "add-product-modal"
+            );
+            if (!claimed) return;
+
+            const cleanCode = (evt.code || "").trim();
+            if (!cleanCode) return;
+
+            const targetVariantId = focusedVariantBarcodeIdRef.current;
+            if (targetVariantId) {
+              setVariants((prev) =>
+                prev.map((v) =>
+                  v.id === targetVariantId ? { ...v, barcode: cleanCode } : v
+                )
+              );
+              setBarcodeFlashTarget(targetVariantId);
+            } else {
+              setBarcode(cleanCode);
+              setBarcodeFlashTarget("main");
+            }
+
+            playFillChime();
+            const sender = evt.scannedByDisplayName || evt.scannedByUsername || "Phone";
+            setLastPhoneFillNote(
+              `Filled from ${sender}'s phone${
+                targetVariantId ? " (variant)" : ""
+              }: ${cleanCode}`
+            );
+            setTimeout(() => setBarcodeFlashTarget(null), 1600);
+          })();
+        }
+      }
+    );
+
+    return () => {
+      unsubSessions();
+      unsubEvents();
+      clearInterval(tick);
+    };
+  }, [shopId, branchId]);
 
   // Barcode 1-click Auto Generator
   const handleAutoGenerateBarcode = () => {
@@ -3124,12 +3257,52 @@ function AddProductModal({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-zinc-300 font-medium">Barcode (Manual or Auto)</label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <label className="text-zinc-300 font-medium shrink-0">
+                    Barcode (Manual or Phone Scan)
+                  </label>
+                  {primaryAddBarcodePhone && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border truncate ${
+                        primaryAddBarcodePhone.mode === "add_barcode"
+                          ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                          : "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                      }`}
+                      title={
+                        primaryAddBarcodePhone.mode === "add_barcode"
+                          ? `${primaryAddBarcodePhone.displayName} is ready — scan a barcode on phone to fill this field`
+                          : `${primaryAddBarcodePhone.displayName}'s phone is connected — tap "Add Barcode" on phone to fill this field`
+                      }
+                    >
+                      <span className="relative flex h-1.5 w-1.5 shrink-0">
+                        <span
+                          className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                            primaryAddBarcodePhone.mode === "add_barcode"
+                              ? "bg-emerald-400"
+                              : "bg-amber-400"
+                          }`}
+                        />
+                        <span
+                          className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                            primaryAddBarcodePhone.mode === "add_barcode"
+                              ? "bg-emerald-400"
+                              : "bg-amber-400"
+                          }`}
+                        />
+                      </span>
+                      <span className="truncate">
+                        {primaryAddBarcodePhone.mode === "add_barcode"
+                          ? `${primaryAddBarcodePhone.displayName} • Phone Ready`
+                          : `${primaryAddBarcodePhone.displayName} • Tap "Add Barcode" on phone`}
+                      </span>
+                    </span>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={handleAutoGenerateBarcode}
-                  className="text-[10px] text-emerald-400 hover:text-emerald-300 cursor-pointer font-medium"
+                  className="text-[10px] text-emerald-400 hover:text-emerald-300 cursor-pointer font-medium shrink-0"
                 >
                   Auto-Generate
                 </button>
@@ -3137,13 +3310,27 @@ function AddProductModal({
               <div className="relative">
                 <input
                   type="text"
-                  placeholder="Enter or generate barcode"
+                  placeholder="Enter, auto-generate, or scan with phone"
                   value={barcode}
+                  onFocus={() => setFocusedVariantBarcodeId(null)}
                   onChange={(e) => setBarcode(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-white/[0.05] border border-white/[0.09] text-white font-mono focus:border-emerald-500 outline-hidden"
+                  className={`w-full px-3 py-2 pr-9 rounded-xl bg-white/[0.05] border text-white font-mono outline-hidden transition-all ${
+                    barcodeFlashTarget === "main"
+                      ? "border-emerald-400 ring-2 ring-emerald-500/35 bg-emerald-500/10"
+                      : "border-white/[0.09] focus:border-emerald-500"
+                  }`}
                 />
-                <Barcode className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+                <Barcode
+                  className={`absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 ${
+                    barcodeFlashTarget === "main" ? "text-emerald-400" : "text-zinc-500"
+                  }`}
+                />
               </div>
+              {lastPhoneFillNote && (
+                <p className="text-[10px] text-emerald-400 mt-1 font-medium">
+                  ✓ {lastPhoneFillNote}
+                </p>
+              )}
             </div>
           </div>
 
@@ -3415,12 +3602,21 @@ function AddProductModal({
                     </div>
 
                     <div>
-                      <span className="block text-[10px] text-zinc-400 mb-0.5">Barcode</span>
+                      <span className="block text-[10px] text-zinc-400 mb-0.5">
+                        Barcode{focusedVariantBarcodeId === v.id ? " (Phone Target)" : ""}
+                      </span>
                       <input
                         type="text"
                         value={v.barcode || ""}
+                        onFocus={() => setFocusedVariantBarcodeId(v.id)}
                         onChange={(e) => handleUpdateVariant(v.id, "barcode", e.target.value)}
-                        className="w-full px-2 py-1 rounded bg-black/40 border border-white/10 text-white font-mono text-[10px] outline-hidden"
+                        className={`w-full px-2 py-1 rounded bg-black/40 border text-white font-mono text-[10px] outline-hidden transition-all ${
+                          barcodeFlashTarget === v.id
+                            ? "border-emerald-400 ring-2 ring-emerald-500/35 bg-emerald-500/10"
+                            : focusedVariantBarcodeId === v.id
+                            ? "border-emerald-500/60"
+                            : "border-white/10"
+                        }`}
                       />
                     </div>
 

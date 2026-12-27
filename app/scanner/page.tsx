@@ -54,11 +54,13 @@ import {
 import {
   PHONE_SCANNER_HEARTBEAT_INTERVAL_MS,
   type PhoneScanEventRecord,
+  type PhoneScannerMode,
 } from "@/lib/scanner/phoneBridgeHelpers";
 import {
   getOrCreatePhoneScannerSessionId,
   heartbeatPhoneScannerSession,
   markPhoneScannerOffline,
+  publishPhoneBarcodeFillEvent,
   publishPhoneScanEvent,
   subscribeToPhoneSessionEvents,
   upsertPhoneScannerSession,
@@ -115,10 +117,13 @@ export default function MobileScannerPage() {
   } | null>(null);
 
   // ── Phone-to-POS Live Bridge State ────────────────────────────────────────
+  const [scannerMode, setScannerMode] = useState<PhoneScannerMode>("pos_billing");
   const [sendToPosEnabled, setSendToPosEnabled] = useState(true);
   const [posBridgeOnline, setPosBridgeOnline] = useState(false);
   const [recentBridgeEvents, setRecentBridgeEvents] = useState<PhoneScanEventRecord[]>([]);
   const bridgeSessionIdRef = useRef<string>("");
+  const scannerModeRef = useRef<PhoneScannerMode>("pos_billing");
+  scannerModeRef.current = scannerMode;
 
   const showFeedback = useCallback((next: ScanFeedback) => {
     setFeedback(next);
@@ -212,6 +217,7 @@ export default function MobileScannerPage() {
           username: session.username,
           displayName: session.displayName || session.username,
           role: session.role,
+          mode: scannerModeRef.current,
         });
         if (!cancelled) setPosBridgeOnline(true);
       } catch {
@@ -227,7 +233,8 @@ export default function MobileScannerPage() {
         session.shopId,
         sid,
         session.branchId,
-        session.branchName
+        session.branchName,
+        scannerModeRef.current
       )
         .then(() => {
           if (!cancelled) setPosBridgeOnline(true);
@@ -241,7 +248,8 @@ export default function MobileScannerPage() {
           session.shopId,
           sid,
           session.branchId,
-          session.branchName
+          session.branchName,
+          scannerModeRef.current
         ).catch(() => {});
       }
     };
@@ -535,12 +543,84 @@ export default function MobileScannerPage() {
     [session, sendToPosEnabled]
   );
 
-  // ── Barcode Lookup via Protected GET /api/product ─────────────────────────
+  // Switch between POS Billing Mode and Add Barcode Mode (updates live session presence immediately)
+  const handleSelectScannerMode = useCallback(
+    (nextMode: PhoneScannerMode) => {
+      setScannerMode(nextMode);
+      scannerModeRef.current = nextMode;
+      if (session && bridgeSessionIdRef.current) {
+        void heartbeatPhoneScannerSession(
+          session.shopId,
+          bridgeSessionIdRef.current,
+          session.branchId,
+          session.branchName,
+          nextMode
+        ).catch(() => {});
+      }
+      showFeedback({
+        kind: "success",
+        message:
+          nextMode === "add_barcode"
+            ? "Add Barcode mode active — scan any barcode to fill the laptop Add Product form."
+            : "POS Billing mode active — scans look up products and send to POS cart.",
+      });
+    },
+    [session, showFeedback]
+  );
+
+  // Send raw barcode directly to the laptop's Add / Edit Product Barcode field
+  const sendRawBarcodeToAddProduct = useCallback(
+    async (rawCode: string) => {
+      if (!session) return;
+      const code = rawCode.trim();
+      if (!code) return;
+
+      const sid =
+        bridgeSessionIdRef.current ||
+        getOrCreatePhoneScannerSessionId(session.uid || session.username);
+      bridgeSessionIdRef.current = sid;
+
+      setIsLookingUp(true);
+      try {
+        await publishPhoneBarcodeFillEvent({
+          shopId: session.shopId,
+          branchId: session.branchId,
+          branchName: session.branchName,
+          sessionId: sid,
+          scannedByUserId: session.uid || session.username,
+          scannedByUsername: session.username,
+          scannedByDisplayName: session.displayName || session.username,
+          code,
+        });
+        setPosBridgeOnline(true);
+        showFeedback({
+          kind: "success",
+          message: `Barcode ${code} sent to laptop Add Product form`,
+        });
+      } catch {
+        showFeedback({
+          kind: "error",
+          message: "Could not send barcode to laptop. Check your connection.",
+        });
+      } finally {
+        setIsLookingUp(false);
+      }
+    },
+    [session, showFeedback]
+  );
+
+  // ── Barcode Lookup via Protected GET /api/product (or Direct Fill in Add Barcode Mode) ─
   const lookupAndAddBarcode = useCallback(
     async (rawCode: string) => {
       if (!session) return;
       const code = rawCode.trim();
       if (!code) return;
+
+      // In Add Barcode mode, stream raw code directly to the laptop Add Product input
+      if (scannerModeRef.current === "add_barcode") {
+        await sendRawBarcodeToAddProduct(code);
+        return;
+      }
 
       setIsLookingUp(true);
       setLastInvoice(null);
@@ -614,7 +694,12 @@ export default function MobileScannerPage() {
         setIsLookingUp(false);
       }
     },
-    [session, getAuthHeaders, broadcastProductToPos, showFeedback]
+    [session, getAuthHeaders, broadcastProductToPos, sendRawBarcodeToAddProduct, showFeedback]
+  );
+
+  const recentBarcodeFillEvents = useMemo(
+    () => recentBridgeEvents.filter((e) => e.kind === "add_barcode"),
+    [recentBridgeEvents]
   );
 
   const handleAddCatalogProduct = useCallback(
@@ -977,20 +1062,48 @@ export default function MobileScannerPage() {
         </button>
       </header>
 
-      {/* Camera Viewfinder + Live POS Link Status + Manual Barcode Entry */}
+      {/* Camera Viewfinder + Mode Switcher + Live POS Link Status + Manual Barcode Entry */}
       <section className="px-3.5 pt-3 space-y-2.5 shrink-0">
+        {/* Scanner Mode Selector: POS Billing vs Add Barcode (for Add Product Form) */}
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#11131c] border border-white/[0.08]">
+          <button
+            type="button"
+            onClick={() => handleSelectScannerMode("pos_billing")}
+            className={`h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              scannerMode === "pos_billing"
+                ? "bg-orange-500 text-zinc-950 shadow-sm"
+                : "text-zinc-300 hover:text-white"
+            }`}
+          >
+            <ShoppingCart className="w-3.5 h-3.5" />
+            <span>POS Billing</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectScannerMode("add_barcode")}
+            className={`h-9 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              scannerMode === "add_barcode"
+                ? "bg-emerald-500 text-zinc-950 shadow-sm"
+                : "text-zinc-300 hover:text-white"
+            }`}
+          >
+            <ScanBarcode className="w-3.5 h-3.5" />
+            <span>Add Barcode</span>
+          </button>
+        </div>
+
         {/* Live Computer POS Terminal Bridge Banner */}
         <div className="px-3 py-2 rounded-xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <span className="relative flex h-2.5 w-2.5 shrink-0">
-              {sendToPosEnabled && posBridgeOnline && (
+              {(scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline && (
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
               )}
               <span
                 className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                  sendToPosEnabled && posBridgeOnline
+                  (scannerMode === "add_barcode" || sendToPosEnabled) && posBridgeOnline
                     ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                    : sendToPosEnabled
+                    : scannerMode === "add_barcode" || sendToPosEnabled
                     ? "bg-amber-400"
                     : "bg-zinc-500"
                 }`}
@@ -1000,7 +1113,11 @@ export default function MobileScannerPage() {
               <div className="text-[11px] font-semibold text-white flex items-center gap-1.5 truncate">
                 <MonitorSmartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span className="truncate">
-                  {sendToPosEnabled
+                  {scannerMode === "add_barcode"
+                    ? posBridgeOnline
+                      ? "Add Barcode → Laptop Product Form"
+                      : "Connecting to Laptop…"
+                    : sendToPosEnabled
                     ? posBridgeOnline
                       ? "Live Linked to POS Billing"
                       : "Connecting to POS Billing…"
@@ -1010,8 +1127,10 @@ export default function MobileScannerPage() {
               {recentBridgeEvents.length > 0 && (
                 <div className="text-[10px] text-zinc-400 truncate">
                   Last:{" "}
-                  <span className="text-zinc-200 font-medium">
-                    {recentBridgeEvents[0].product.name}
+                  <span className="text-zinc-200 font-medium font-mono">
+                    {recentBridgeEvents[0].kind === "add_barcode"
+                      ? recentBridgeEvents[0].code
+                      : recentBridgeEvents[0].product?.name || recentBridgeEvents[0].code}
                   </span>{" "}
                   •{" "}
                   <span
@@ -1022,7 +1141,11 @@ export default function MobileScannerPage() {
                     }
                   >
                     {recentBridgeEvents[0].status === "consumed"
-                      ? "Added on POS"
+                      ? recentBridgeEvents[0].kind === "add_barcode"
+                        ? "Filled on Laptop"
+                        : "Added on POS"
+                      : recentBridgeEvents[0].kind === "add_barcode"
+                      ? "Open Add Product on Laptop…"
                       : "Waiting for POS…"}
                   </span>
                 </div>
@@ -1030,17 +1153,23 @@ export default function MobileScannerPage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSendToPosEnabled((v) => !v)}
-            className={`h-7 px-2.5 rounded-lg text-[10px] font-bold border shrink-0 cursor-pointer transition-colors ${
-              sendToPosEnabled
-                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
-                : "bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white"
-            }`}
-          >
-            {sendToPosEnabled ? "Auto-Send ON" : "Auto-Send OFF"}
-          </button>
+          {scannerMode === "pos_billing" ? (
+            <button
+              type="button"
+              onClick={() => setSendToPosEnabled((v) => !v)}
+              className={`h-7 px-2.5 rounded-lg text-[10px] font-bold border shrink-0 cursor-pointer transition-colors ${
+                sendToPosEnabled
+                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+                  : "bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white"
+              }`}
+            >
+              {sendToPosEnabled ? "Auto-Send ON" : "Auto-Send OFF"}
+            </button>
+          ) : (
+            <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold shrink-0">
+              Fill Mode
+            </span>
+          )}
         </div>
 
         <CameraBarcodeScanner
@@ -1056,16 +1185,24 @@ export default function MobileScannerPage() {
               type="text"
               value={manualCode}
               onChange={(e) => setManualCode(e.target.value)}
-              placeholder="Or type barcode / SKU…"
+              placeholder={
+                scannerMode === "add_barcode"
+                  ? "Or type barcode to fill on laptop…"
+                  : "Or type barcode / SKU…"
+              }
               className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
             />
           </div>
           <button
             type="submit"
             disabled={isLookingUp || !manualCode.trim()}
-            className="h-10 px-4 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 border border-white/10 text-xs font-semibold text-white cursor-pointer"
+            className={`h-10 px-4 rounded-xl disabled:opacity-40 border text-xs font-semibold cursor-pointer ${
+              scannerMode === "add_barcode"
+                ? "bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-zinc-950 font-bold"
+                : "bg-white/[0.08] hover:bg-white/[0.14] border-white/10 text-white"
+            }`}
           >
-            Add
+            {scannerMode === "add_barcode" ? "Send" : "Add"}
           </button>
         </form>
 
@@ -1126,7 +1263,77 @@ export default function MobileScannerPage() {
         )}
       </section>
 
-      {/* Scanned Cart & Live Shop Branch Products */}
+      {/* Bottom Area: Add Barcode History OR Scanned Cart & Live Shop Branch Products */}
+      {scannerMode === "add_barcode" ? (
+        <section className="flex-1 px-3.5 py-3 space-y-2.5 overflow-y-auto pb-8">
+          <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-1">
+            <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+              <ScanBarcode className="w-4 h-4 shrink-0" />
+              <span>Add Barcode to Laptop Product Form</span>
+            </div>
+            <p className="text-[11px] text-zinc-300 leading-relaxed">
+              Open <span className="font-semibold text-white">Products → Add Product</span> on your
+              laptop, then scan any product or variant barcode with your phone camera. The code will
+              automatically fill the Barcode input field.
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between pt-1">
+            <span className="text-xs font-bold text-zinc-200">
+              Recent Barcodes Sent ({recentBarcodeFillEvents.length})
+            </span>
+          </div>
+
+          {recentBarcodeFillEvents.length === 0 ? (
+            <div className="py-8 rounded-2xl bg-white/[0.02] border border-white/[0.06] text-center px-4">
+              <p className="text-xs font-semibold text-zinc-300">Ready to Scan New Barcode</p>
+              <p className="text-[11px] text-zinc-500 mt-1">
+                Point your camera at any product box or label to auto-fill it on your laptop.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {recentBarcodeFillEvents.map((evt) => (
+                <div
+                  key={evt.eventId}
+                  className="p-3 rounded-2xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-mono font-bold text-white truncate">
+                      {evt.code}
+                    </div>
+                    <div className="flex items-center gap-2 text-[10px] mt-0.5">
+                      <span
+                        className={`font-semibold ${
+                          evt.status === "consumed" ? "text-emerald-400" : "text-amber-300"
+                        }`}
+                      >
+                        {evt.status === "consumed"
+                          ? "✓ Filled on Laptop"
+                          : "Waiting for Add Product form…"}
+                      </span>
+                      <span className="text-zinc-500">
+                        {new Date(evt.createdAt).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit",
+                        })}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void sendRawBarcodeToAddProduct(evt.code)}
+                    className="h-8 px-3 rounded-xl bg-white/[0.06] hover:bg-emerald-500/20 border border-white/10 text-[11px] font-semibold text-zinc-200 hover:text-emerald-200 cursor-pointer shrink-0"
+                  >
+                    Resend
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
       <section className="flex-1 px-3.5 py-3 space-y-2.5 overflow-y-auto pb-28">
         {/* 2-Tab Switcher: Scanned Cart vs Live Shop Branch Products */}
         <div className="flex items-center justify-between gap-2">
@@ -1404,8 +1611,10 @@ export default function MobileScannerPage() {
           </div>
         )}
       </section>
+      )}
 
-      {/* Sticky Bottom Total & Checkout Bar */}
+      {/* Sticky Bottom Total & Checkout Bar (POS Billing Mode Only) */}
+      {scannerMode === "pos_billing" && (
       <footer className="fixed bottom-0 left-0 right-0 z-30 bg-[#0b0d15]/95 backdrop-blur-xl border-t border-white/10">
         <div className="max-w-lg mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div>
@@ -1432,6 +1641,7 @@ export default function MobileScannerPage() {
           </button>
         </div>
       </footer>
+      )}
     </main>
   );
 }

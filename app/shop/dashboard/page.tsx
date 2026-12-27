@@ -1331,6 +1331,8 @@ export default function ShopDashboardPOS() {
     processedPhoneScanIdsRef.current.add(event.eventId);
 
     void (async () => {
+      const dto = event.product;
+      if (!dto) return;
       const claimed = await consumePhoneScanEvent(
         shop.shopId,
         event.eventId,
@@ -1338,7 +1340,6 @@ export default function ShopDashboardPOS() {
       );
       if (!claimed) return;
 
-      const dto = event.product;
       const matchedCatalogProduct =
         products.find((p) => p.id === dto.id) ||
         products.find(
