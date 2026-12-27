@@ -19,6 +19,7 @@ import {
   verifyShopServerSessionToken,
   getSecureCookieOptions,
 } from "@/lib/auth/serverSession";
+import { getAdminAuth } from "@/lib/firebaseAdmin";
 
 export async function POST(request: NextRequest) {
   try {
@@ -56,11 +57,31 @@ export async function POST(request: NextRequest) {
       branchName: selectedBranchName,
     });
 
+    // Optional: mint a Firebase Custom Token when Firebase Admin SDK credentials are configured
+    // so mobile clients (e.g. /scanner) can sign into Firebase Auth and send Bearer ID tokens.
+    let firebaseCustomToken: string | undefined;
+    try {
+      const adminAuth = getAdminAuth();
+      if (adminAuth) {
+        firebaseCustomToken = await adminAuth.createCustomToken(user.uid, {
+          shopId: shop.shopId,
+          shopName: shop.shopName,
+          branchId: selectedBranchId,
+          branchName: selectedBranchName,
+          role: user.role || "cashier",
+          username: user.username,
+        });
+      }
+    } catch (customTokenErr) {
+      console.warn("[ShopSession] Could not mint Firebase custom token:", customTokenErr);
+    }
+
     const response = NextResponse.json({
       authenticated: true,
       user,
       shop,
       session,
+      ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     });
 
     response.cookies.set(

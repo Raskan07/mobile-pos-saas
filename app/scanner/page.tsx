@@ -1,0 +1,899 @@
+"use client";
+
+/**
+ * app/scanner/page.tsx
+ *
+ * Phone-First POS Camera Barcode Scanner Page.
+ * 1. Authentication gate directly on the scanner page:
+ *    - Verify Shop ID -> dynamically loads shop branches
+ *    - Choose Branch + enter Username & Password
+ *    - Authenticates via POST /api/auth/shop/session (HttpOnly cookie + Firebase Auth custom token)
+ * 2. Live Camera Scanner + Running POS Cart:
+ *    - Streams back camera via CameraBarcodeScanner (@zxing/browser, 2s cooldown)
+ *    - Calls GET /api/product?code=...&branchId=... with Firebase ID Token Bearer header
+ *    - Adds scanned items to cart with quantities, +/- controls, running total,
+ *      clear unknown-barcode/camera error messages, and 1-tap Cash Checkout via POST /api/sales.
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Image from "next/image";
+import { signInWithCustomToken, signOut as firebaseSignOut } from "firebase/auth";
+import {
+  AlertCircle,
+  ArrowRight,
+  Building2,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Keyboard,
+  LogOut,
+  Minus,
+  Package,
+  Plus,
+  ScanBarcode,
+  ShoppingCart,
+  Trash2,
+  X,
+} from "lucide-react";
+import { auth } from "@/lib/firebase";
+import { verifyShopExists, normalizeShopId } from "@/lib/services/shopAuthService";
+import { ensureDefaultBranch, getBranches } from "@/lib/services/branchService";
+import type { Shop } from "@/lib/types/shop";
+import { DEFAULT_BRANCH_ID, type Branch } from "@/lib/types/branch";
+import CameraBarcodeScanner from "@/components/scanner/CameraBarcodeScanner";
+import {
+  addScannedProductToCart,
+  calculateScannerCartTotals,
+  updateScannerCartQty,
+  type ScannedProductDTO,
+  type ScannerCartItem,
+} from "@/lib/scanner/barcodeScannerHelpers";
+
+interface ActiveScannerSession {
+  shopId: string;
+  shopName: string;
+  branchId: string;
+  branchName: string;
+  uid: string;
+  username: string;
+  displayName: string;
+  role: string;
+}
+
+interface ScanFeedback {
+  kind: "success" | "error" | "warning";
+  message: string;
+}
+
+export default function MobileScannerPage() {
+  // ── Session State ──────────────────────────────────────────────────────────
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [session, setSession] = useState<ActiveScannerSession | null>(null);
+  const [branches, setBranches] = useState<Branch[]>([]);
+
+  // ── Login Form State (Shop ID -> Branch + Username + Password) ─────────────
+  const [loginStep, setLoginStep] = useState<1 | 2>(1);
+  const [shopIdInput, setShopIdInput] = useState("");
+  const [verifiedShop, setVerifiedShop] = useState<Shop | null>(null);
+  const [selectedBranchId, setSelectedBranchId] = useState<string>(DEFAULT_BRANCH_ID);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  // ── Scanner & Cart State ───────────────────────────────────────────────────
+  const [cart, setCart] = useState<ScannerCartItem[]>([]);
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [manualCode, setManualCode] = useState("");
+  const [feedback, setFeedback] = useState<ScanFeedback | null>(null);
+  const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [lastInvoice, setLastInvoice] = useState<{
+    invoiceNumber: string;
+    total: number;
+    itemCount: number;
+  } | null>(null);
+
+  const showFeedback = useCallback((next: ScanFeedback) => {
+    setFeedback(next);
+  }, []);
+
+  // Auto-dismiss feedback toast after 3.5s
+  useEffect(() => {
+    if (!feedback) return;
+    const t = setTimeout(() => setFeedback(null), 3600);
+    return () => clearTimeout(t);
+  }, [feedback]);
+
+  // Check for existing active shop session on mount
+  useEffect(() => {
+    let active = true;
+    const checkSession = async () => {
+      try {
+        const res = await fetch("/api/auth/shop/session", {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          if (active) setCheckingSession(false);
+          return;
+        }
+        const data = await res.json();
+        if (active && data?.authenticated && data.session?.shopId) {
+          const s = data.session;
+          setSession({
+            shopId: s.shopId,
+            shopName: s.shopName || s.shopId,
+            branchId: s.branchId || DEFAULT_BRANCH_ID,
+            branchName: s.branchName || "Main Branch",
+            uid: s.uid,
+            username: s.username,
+            displayName: s.displayName || s.username,
+            role: s.role || "cashier",
+          });
+          // Load branches for quick branch display
+          try {
+            const list = await getBranches(s.shopId);
+            if (active && list.length > 0) setBranches(list);
+          } catch {
+            // ignore branch preload error
+          }
+        }
+      } catch {
+        // stay on login screen
+      } finally {
+        if (active) setCheckingSession(false);
+      }
+    };
+    void checkSession();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // ── Login Step 1: Verify Shop ID & load branches ──────────────────────────
+  const handleVerifyShop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanShopId = normalizeShopId(shopIdInput);
+    if (!cleanShopId) {
+      setLoginError("Please enter your Shop ID.");
+      return;
+    }
+
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const shop = await verifyShopExists(cleanShopId);
+      if (!shop) {
+        setLoginError(`Shop "${cleanShopId}" was not found. Check your Shop ID and try again.`);
+        return;
+      }
+      if (shop.status === "suspended" || shop.subscription?.status === "suspended") {
+        setLoginError("This shop account is currently suspended.");
+        return;
+      }
+
+      setVerifiedShop(shop);
+      setShopIdInput(shop.shopId);
+
+      // Load real shop branches
+      let branchList = await getBranches(shop.shopId);
+      if (branchList.length === 0) {
+        const def = await ensureDefaultBranch(shop.shopId, shop.shopName, shop.address, shop.phone);
+        branchList = [def];
+      }
+      const activeBranches = branchList.filter((b) => b.status !== "inactive");
+      const finalBranches = activeBranches.length > 0 ? activeBranches : branchList;
+      setBranches(finalBranches);
+      setSelectedBranchId(finalBranches[0]?.branchId || DEFAULT_BRANCH_ID);
+      setLoginStep(2);
+    } catch (err: unknown) {
+      setLoginError(
+        err instanceof Error ? err.message : "Could not verify Shop ID. Check your connection."
+      );
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  // ── Login Step 2: Authenticate with Branch + Username + Password ──────────
+  const handleShopLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifiedShop) return;
+    if (!username.trim() || !password) {
+      setLoginError("Enter your username and password.");
+      return;
+    }
+
+    const chosenBranch = branches.find((b) => b.branchId === selectedBranchId);
+    const branchId = chosenBranch?.branchId || selectedBranchId || DEFAULT_BRANCH_ID;
+    const branchName = chosenBranch?.name || "Main Branch";
+
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch("/api/auth/shop/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          shopId: verifiedShop.shopId,
+          username: username.trim(),
+          password,
+          selectedBranchId: branchId,
+          selectedBranchName: branchName,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        throw new Error(data?.error || "Invalid username or password.");
+      }
+
+      // Sign into Firebase Auth with the server-minted custom token when configured,
+      // enabling Firebase Authentication ID tokens on /api/product calls.
+      if (typeof data.firebaseCustomToken === "string" && data.firebaseCustomToken) {
+        try {
+          await signInWithCustomToken(auth, data.firebaseCustomToken);
+        } catch {
+          // Session cookie remains active as fallback
+        }
+      }
+
+      setSession({
+        shopId: data.shop?.shopId || verifiedShop.shopId,
+        shopName: data.shop?.shopName || verifiedShop.shopName,
+        branchId,
+        branchName,
+        uid: data.user?.uid || "",
+        username: data.user?.username || username.trim(),
+        displayName: data.user?.displayName || data.user?.username || username.trim(),
+        role: data.user?.role || "cashier",
+      });
+      setPassword("");
+      setLoginError(null);
+    } catch (err: unknown) {
+      setLoginError(err instanceof Error ? err.message : "Login failed. Please try again.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await fetch("/api/auth/shop/session", {
+        method: "DELETE",
+        credentials: "include",
+      });
+    } catch {
+      // ignore
+    }
+    try {
+      await firebaseSignOut(auth);
+    } catch {
+      // ignore
+    }
+    setSession(null);
+    setCart([]);
+    setLastInvoice(null);
+    setLoginStep(1);
+    setPassword("");
+    setFeedback(null);
+  };
+
+  // ── Barcode Lookup via Protected GET /api/product ─────────────────────────
+  const lookupAndAddBarcode = useCallback(
+    async (rawCode: string) => {
+      if (!session) return;
+      const code = rawCode.trim();
+      if (!code) return;
+
+      setIsLookingUp(true);
+      setLastInvoice(null);
+      try {
+        const headers: Record<string, string> = {};
+        if (auth.currentUser) {
+          try {
+            const idToken = await auth.currentUser.getIdToken();
+            if (idToken) {
+              headers.Authorization = `Bearer ${idToken}`;
+            }
+          } catch {
+            // Fall back to HttpOnly session cookie
+          }
+        }
+
+        const params = new URLSearchParams({
+          code,
+          branchId: session.branchId,
+        });
+
+        const res = await fetch(`/api/product?${params.toString()}`, {
+          method: "GET",
+          headers,
+          credentials: "include",
+          cache: "no-store",
+        });
+
+        const data = await res.json().catch(() => ({}));
+
+        if (res.status === 401) {
+          showFeedback({
+            kind: "error",
+            message: "Session expired. Please sign in again.",
+          });
+          setSession(null);
+          return;
+        }
+
+        if (res.status === 400) {
+          showFeedback({
+            kind: "warning",
+            message: data?.error || `Invalid barcode "${code}".`,
+          });
+          return;
+        }
+
+        if (res.status === 404) {
+          showFeedback({
+            kind: "error",
+            message: `Unknown barcode: ${code}`,
+          });
+          return;
+        }
+
+        if (!res.ok) {
+          showFeedback({
+            kind: "error",
+            message: data?.error || "Failed to look up product.",
+          });
+          return;
+        }
+
+        const product = data as ScannedProductDTO;
+        setCart((prev) => addScannedProductToCart(prev, product));
+        showFeedback({
+          kind: "success",
+          message: `Added ${product.name}${
+            product.variantLabel ? ` (${product.variantLabel})` : ""
+          } • ${product.currency || "LKR"} ${Number(product.price || 0).toLocaleString()}`,
+        });
+      } catch {
+        showFeedback({
+          kind: "error",
+          message: "Network error looking up barcode. Check your connection.",
+        });
+      } finally {
+        setIsLookingUp(false);
+      }
+    },
+    [session, showFeedback]
+  );
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualCode.trim()) return;
+    const code = manualCode.trim();
+    setManualCode("");
+    void lookupAndAddBarcode(code);
+  };
+
+  const totals = useMemo(() => calculateScannerCartTotals(cart), [cart]);
+  const currency = cart[0]?.product.currency || "LKR";
+
+  // ── Complete Cash Sale directly from Phone Scanner via POST /api/sales ────
+  const handleCompleteSale = async () => {
+    if (!session || cart.length === 0 || isCheckingOut) return;
+    setIsCheckingOut(true);
+    try {
+      const items = cart.map((c) => ({
+        lineType: "product" as const,
+        productId: c.product.id,
+        name: c.product.name,
+        variant: c.product.variantLabel || "",
+        variantId: c.product.variantId || "",
+        sku: c.product.sku || c.product.code,
+        barcode: c.product.barcode || c.product.code,
+        unitPrice: c.product.price,
+        costPrice: c.product.costPrice || 0,
+        quantity: c.quantity,
+        discount: 0,
+        subtotal: Math.round(c.product.price * c.quantity * 100) / 100,
+        taxable: true,
+        categoryName: c.product.categoryName || "",
+        brand: c.product.brand || "",
+        imageUrl: c.product.imageUrl || "",
+      }));
+
+      const res = await fetch("/api/sales", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          shopId: session.shopId,
+          shopName: session.shopName,
+          branchId: session.branchId,
+          branchName: session.branchName,
+          cashier: {
+            userId: session.uid,
+            username: session.username,
+            displayName: session.displayName,
+            role: session.role,
+          },
+          items,
+          subtotal: totals.runningTotal,
+          discountSetting: { type: "fixed", value: 0 },
+          discountAmount: 0,
+          taxRate: 0,
+          taxAmount: 0,
+          grandTotal: totals.runningTotal,
+          paymentMethod: "cash",
+          cashReceived: totals.runningTotal,
+          notes: "Mobile Camera Scanner Checkout",
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showFeedback({
+          kind: "error",
+          message: data?.error || "Could not complete sale.",
+        });
+        return;
+      }
+
+      setLastInvoice({
+        invoiceNumber: data?.sale?.invoiceNumber || "INV-DONE",
+        total: totals.runningTotal,
+        itemCount: totals.totalItems,
+      });
+      setCart([]);
+      showFeedback({
+        kind: "success",
+        message: `Sale completed (${data?.sale?.invoiceNumber || "Saved"})`,
+      });
+    } catch {
+      showFeedback({
+        kind: "error",
+        message: "Network error completing sale. Please try again.",
+      });
+    } finally {
+      setIsCheckingOut(false);
+    }
+  };
+
+  // ── Loading Screen ─────────────────────────────────────────────────────────
+  if (checkingSession) {
+    return (
+      <main className="min-h-dvh bg-[#07080d] flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-orange-500/30 border-t-orange-500 animate-spin" />
+      </main>
+    );
+  }
+
+  // ── Unauthenticated: Phone-First Shop ID + Branch + Username + Password ───
+  if (!session) {
+    return (
+      <main className="min-h-dvh bg-[#07080d] text-zinc-100 flex flex-col justify-between p-5 max-w-md mx-auto">
+        <div className="pt-8 space-y-6">
+          {/* Brand Header */}
+          <div className="flex flex-col items-center text-center space-y-3">
+            <Image
+              src="/assets/logo.png"
+              alt="Skyfox POS"
+              width={140}
+              height={46}
+              priority
+              className="h-9 w-auto object-contain"
+            />
+            <div>
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-orange-500/15 border border-orange-500/30 text-orange-300 text-[11px] font-semibold">
+                <ScanBarcode className="w-3.5 h-3.5" />
+                <span>Mobile Barcode Scanner</span>
+              </div>
+              <h1 className="text-lg font-bold text-white mt-2">
+                {loginStep === 1 ? "Sign in to your Shop" : verifiedShop?.shopName || "Select Branch & Sign In"}
+              </h1>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                {loginStep === 1
+                  ? "Enter your Shop ID to load branches"
+                  : `Shop ID: ${verifiedShop?.shopId}`}
+              </p>
+            </div>
+          </div>
+
+          {loginError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{loginError}</span>
+            </div>
+          )}
+
+          {/* Step 1: Shop ID */}
+          {loginStep === 1 ? (
+            <form onSubmit={handleVerifyShop} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="scanner-shop-id"
+                  className="block text-xs font-semibold text-zinc-300 mb-1.5"
+                >
+                  Shop ID
+                </label>
+                <input
+                  id="scanner-shop-id"
+                  type="text"
+                  autoCapitalize="characters"
+                  autoComplete="organization"
+                  required
+                  value={shopIdInput}
+                  onChange={(e) => setShopIdInput(e.target.value.toUpperCase())}
+                  placeholder="e.g. SHP-4413"
+                  className="w-full h-12 px-4 rounded-xl bg-[#11131c] border border-white/15 text-base font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loginBusy}
+                className="w-full h-12 rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-zinc-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-transform"
+              >
+                <span>{loginBusy ? "Checking Shop…" : "Continue"}</span>
+                {!loginBusy && <ArrowRight className="w-4 h-4" />}
+              </button>
+            </form>
+          ) : (
+            /* Step 2: Choose Branch + Username + Password */
+            <form onSubmit={handleShopLogin} className="space-y-3.5">
+              <div>
+                <label
+                  htmlFor="scanner-branch"
+                  className="block text-xs font-semibold text-zinc-300 mb-1.5"
+                >
+                  Choose Branch
+                </label>
+                <div className="relative">
+                  <Building2 className="w-4 h-4 text-orange-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <select
+                    id="scanner-branch"
+                    value={selectedBranchId}
+                    onChange={(e) => setSelectedBranchId(e.target.value)}
+                    className="w-full h-12 pl-10 pr-4 rounded-xl bg-[#11131c] border border-white/15 text-sm text-white focus:outline-none focus:border-orange-500"
+                  >
+                    {branches.map((b) => (
+                      <option key={b.branchId} value={b.branchId}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="scanner-username"
+                  className="block text-xs font-semibold text-zinc-300 mb-1.5"
+                >
+                  Username
+                </label>
+                <input
+                  id="scanner-username"
+                  type="text"
+                  autoCapitalize="none"
+                  autoComplete="username"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Enter username"
+                  className="w-full h-12 px-4 rounded-xl bg-[#11131c] border border-white/15 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="scanner-password"
+                  className="block text-xs font-semibold text-zinc-300 mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="scanner-password"
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
+                    className="w-full h-12 pl-4 pr-11 rounded-xl bg-[#11131c] border border-white/15 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loginBusy}
+                className="w-full h-12 rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-50 text-zinc-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.99] transition-transform mt-2"
+              >
+                <span>{loginBusy ? "Signing In…" : "Open Camera Scanner"}</span>
+                {!loginBusy && <ScanBarcode className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginStep(1);
+                  setLoginError(null);
+                  setPassword("");
+                }}
+                className="w-full py-2.5 text-xs text-zinc-400 hover:text-white cursor-pointer"
+              >
+                ← Change Shop ID
+              </button>
+            </form>
+          )}
+        </div>
+
+        <p className="text-center text-[11px] text-zinc-500 pb-4">
+          Use over HTTPS on your phone to enable the back camera.
+        </p>
+      </main>
+    );
+  }
+
+  // ── Authenticated: Phone-First Live Camera Scanner + Running Cart ─────────
+  return (
+    <main className="min-h-dvh bg-[#07080d] text-zinc-100 flex flex-col max-w-lg mx-auto">
+      {/* Compact Sticky Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#0b0d15]/95 backdrop-blur-xl border-b border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
+            <span className="text-sm font-bold text-white truncate">
+              {session.shopName}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate">
+            <span className="font-mono text-orange-300/90">{session.shopId}</span>
+            <span>•</span>
+            <span className="truncate">{session.branchName}</span>
+            <span>•</span>
+            <span className="truncate">{session.displayName}</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleSignOut}
+          aria-label="Sign out"
+          className="h-9 px-3 rounded-xl bg-white/[0.06] hover:bg-rose-500/20 border border-white/10 text-xs font-semibold text-zinc-200 hover:text-rose-200 flex items-center gap-1.5 shrink-0 cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>Sign Out</span>
+        </button>
+      </header>
+
+      {/* Camera Viewfinder + Manual Barcode Entry */}
+      <section className="px-3.5 pt-3 space-y-2.5 shrink-0">
+        <CameraBarcodeScanner
+          onScan={lookupAndAddBarcode}
+          isLookingUp={isLookingUp}
+        />
+
+        {/* Manual Barcode Fallback Input */}
+        <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Keyboard className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={manualCode}
+              onChange={(e) => setManualCode(e.target.value)}
+              placeholder="Or type barcode / SKU…"
+              className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isLookingUp || !manualCode.trim()}
+            className="h-10 px-4 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 border border-white/10 text-xs font-semibold text-white cursor-pointer"
+          >
+            Add
+          </button>
+        </form>
+
+        {/* Live Scan Feedback Toast */}
+        {feedback && (
+          <div
+            role="status"
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+              feedback.kind === "success"
+                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+                : feedback.kind === "warning"
+                ? "bg-amber-500/15 border-amber-500/35 text-amber-200"
+                : "bg-rose-500/15 border-rose-500/35 text-rose-200"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {feedback.kind === "success" ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              )}
+              <span className="truncate">{feedback.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label="Dismiss message"
+              className="p-0.5 text-zinc-400 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Completed Sale Confirmation Banner */}
+        {lastInvoice && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs">
+            <div>
+              <div className="font-bold text-emerald-300">
+                Sale Recorded • {lastInvoice.invoiceNumber}
+              </div>
+              <div className="text-[11px] text-zinc-300 font-mono">
+                {lastInvoice.itemCount} item(s) • {currency}{" "}
+                {lastInvoice.total.toLocaleString("en-US", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLastInvoice(null)}
+              className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Running Cart List */}
+      <section className="flex-1 px-3.5 py-3 space-y-2 overflow-y-auto pb-28">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-zinc-200">
+            <ShoppingCart className="w-3.5 h-3.5 text-orange-400" />
+            <span>Scanned Cart</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-white/[0.08] text-[10px] font-mono text-zinc-300">
+              {totals.totalItems}
+            </span>
+          </div>
+          {cart.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setCart([])}
+              className="text-[11px] text-zinc-400 hover:text-rose-300 cursor-pointer"
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+
+        {cart.length === 0 ? (
+          <div className="py-10 rounded-2xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center text-center px-4 gap-2">
+            <Package className="w-7 h-7 text-zinc-600" />
+            <p className="text-xs font-semibold text-zinc-300">Ready to Scan</p>
+            <p className="text-[11px] text-zinc-500 max-w-xs">
+              Point the back camera at any product barcode to automatically fetch its price and add it to the cart.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {cart.map((item) => (
+              <div
+                key={item.key}
+                className="p-3 rounded-2xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-bold text-white truncate">
+                    {item.product.name}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-0.5 flex-wrap">
+                    {item.product.variantLabel && (
+                      <span className="text-orange-300/90">{item.product.variantLabel}</span>
+                    )}
+                    <span className="font-mono text-zinc-500">
+                      {item.product.barcode || item.product.sku || item.product.code}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-zinc-300 mt-1">
+                    {item.product.currency || currency}{" "}
+                    {item.product.price.toLocaleString("en-US", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    × {item.quantity} ={" "}
+                    <span className="font-bold text-emerald-300">
+                      {item.product.currency || currency}{" "}
+                      {(item.product.price * item.quantity).toLocaleString("en-US", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Thumb-Friendly Quantity Stepper */}
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Decrease quantity of ${item.product.name}`}
+                    onClick={() =>
+                      setCart((prev) => updateScannerCartQty(prev, item.key, -1))
+                    }
+                    className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 flex items-center justify-center text-white cursor-pointer active:scale-95"
+                  >
+                    {item.quantity === 1 ? (
+                      <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                    ) : (
+                      <Minus className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <span className="w-7 text-center text-xs font-mono font-bold text-white">
+                    {item.quantity}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Increase quantity of ${item.product.name}`}
+                    onClick={() =>
+                      setCart((prev) => updateScannerCartQty(prev, item.key, 1))
+                    }
+                    className="w-9 h-9 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/35 flex items-center justify-center text-orange-300 cursor-pointer active:scale-95"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Sticky Bottom Total & Checkout Bar */}
+      <footer className="fixed bottom-0 left-0 right-0 z-30 bg-[#0b0d15]/95 backdrop-blur-xl border-t border-white/10">
+        <div className="max-w-lg mx-auto px-4 py-3 flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[10px] uppercase tracking-wider text-zinc-400 font-semibold">
+              Total ({totals.totalItems} {totals.totalItems === 1 ? "item" : "items"})
+            </div>
+            <div className="text-lg font-black font-mono text-white leading-tight">
+              {currency}{" "}
+              {totals.runningTotal.toLocaleString("en-US", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={cart.length === 0 || isCheckingOut}
+            onClick={handleCompleteSale}
+            className="h-11 px-5 rounded-xl bg-orange-500 hover:bg-orange-400 disabled:opacity-40 text-zinc-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer active:scale-[0.98] transition-all"
+          >
+            <span>{isCheckingOut ? "Processing…" : "Complete Cash Sale"}</span>
+            {!isCheckingOut && <ArrowRight className="w-4 h-4" />}
+          </button>
+        </div>
+      </footer>
+    </main>
+  );
+}
