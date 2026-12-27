@@ -317,6 +317,25 @@ service cloud.firestore {
         allow read, write: if (!isSignedIn() || belongsToShop(shopId));
       }
 
+      // 16B. Real-Time Phone-to-POS Barcode Scanner Bridge (`scanner_sessions`, `scanner_events`)
+      //      - Strictly isolated by `shopId` so phone scans only stream to terminals in the same shop.
+      match /scanner_sessions/{sessionId} {
+        allow read: if (!isSignedIn() || belongsToShop(shopId));
+        allow create, update: if request.resource.data.shopId == shopId && (
+          !isSignedIn() || belongsToShop(shopId)
+        );
+        allow delete: if (!isSignedIn() || belongsToShop(shopId));
+      }
+
+      match /scanner_events/{eventId} {
+        allow read: if (!isSignedIn() || belongsToShop(shopId));
+        allow create: if request.resource.data.shopId == shopId && (
+          !isSignedIn() || belongsToShop(shopId)
+        );
+        allow update: if (!isSignedIn() || belongsToShop(shopId));
+        allow delete: if isShopAdminFor(shopId);
+      }
+
       // 17. All other shop subcollections (products, installments, etc.)
       match /{subcollection}/{docId} {
         allow read, write: if true;

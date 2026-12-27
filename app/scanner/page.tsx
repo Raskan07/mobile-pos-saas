@@ -15,7 +15,7 @@
  *      clear unknown-barcode/camera error messages, and 1-tap Cash Checkout via POST /api/sales.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { signInWithCustomToken, signOut as firebaseSignOut } from "firebase/auth";
 import {
@@ -28,6 +28,7 @@ import {
   Keyboard,
   LogOut,
   Minus,
+  MonitorSmartphone,
   Package,
   Plus,
   RefreshCw,
@@ -50,6 +51,18 @@ import {
   type ScannedProductDTO,
   type ScannerCartItem,
 } from "@/lib/scanner/barcodeScannerHelpers";
+import {
+  PHONE_SCANNER_HEARTBEAT_INTERVAL_MS,
+  type PhoneScanEventRecord,
+} from "@/lib/scanner/phoneBridgeHelpers";
+import {
+  getOrCreatePhoneScannerSessionId,
+  heartbeatPhoneScannerSession,
+  markPhoneScannerOffline,
+  publishPhoneScanEvent,
+  subscribeToPhoneSessionEvents,
+  upsertPhoneScannerSession,
+} from "@/lib/services/phoneScannerBridgeService";
 
 interface ActiveScannerSession {
   shopId: string;
@@ -100,6 +113,12 @@ export default function MobileScannerPage() {
     total: number;
     itemCount: number;
   } | null>(null);
+
+  // ── Phone-to-POS Live Bridge State ────────────────────────────────────────
+  const [sendToPosEnabled, setSendToPosEnabled] = useState(true);
+  const [posBridgeOnline, setPosBridgeOnline] = useState(false);
+  const [recentBridgeEvents, setRecentBridgeEvents] = useState<PhoneScanEventRecord[]>([]);
+  const bridgeSessionIdRef = useRef<string>("");
 
   const showFeedback = useCallback((next: ScanFeedback) => {
     setFeedback(next);
@@ -168,6 +187,86 @@ export default function MobileScannerPage() {
     }
     void fetchShopBranchProducts(session);
   }, [session, fetchShopBranchProducts]);
+
+  // Real-time Phone Presence Heartbeat & POS Bridge Subscription
+  useEffect(() => {
+    if (!session) {
+      setPosBridgeOnline(false);
+      setRecentBridgeEvents([]);
+      bridgeSessionIdRef.current = "";
+      return;
+    }
+
+    const sid = getOrCreatePhoneScannerSessionId(session.uid || session.username);
+    bridgeSessionIdRef.current = sid;
+
+    let cancelled = false;
+    const registerPresence = async () => {
+      try {
+        await upsertPhoneScannerSession({
+          sessionId: sid,
+          shopId: session.shopId,
+          branchId: session.branchId,
+          branchName: session.branchName,
+          userId: session.uid || session.username,
+          username: session.username,
+          displayName: session.displayName || session.username,
+          role: session.role,
+        });
+        if (!cancelled) setPosBridgeOnline(true);
+      } catch {
+        if (!cancelled) setPosBridgeOnline(false);
+      }
+    };
+
+    void registerPresence();
+
+    const heartbeatTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void heartbeatPhoneScannerSession(
+        session.shopId,
+        sid,
+        session.branchId,
+        session.branchName
+      )
+        .then(() => {
+          if (!cancelled) setPosBridgeOnline(true);
+        })
+        .catch(() => {});
+    }, PHONE_SCANNER_HEARTBEAT_INTERVAL_MS);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void heartbeatPhoneScannerSession(
+          session.shopId,
+          sid,
+          session.branchId,
+          session.branchName
+        ).catch(() => {});
+      }
+    };
+
+    const handlePageHide = () => {
+      void markPhoneScannerOffline(session.shopId, sid).catch(() => {});
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handlePageHide);
+
+    const unsubEvents = subscribeToPhoneSessionEvents(session.shopId, sid, (events) => {
+      if (!cancelled) setRecentBridgeEvents(events);
+    });
+
+    return () => {
+      cancelled = true;
+      clearInterval(heartbeatTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("beforeunload", handlePageHide);
+      unsubEvents();
+    };
+  }, [session]);
 
   // Auto-dismiss feedback toast after 3.5s
   useEffect(() => {
@@ -355,6 +454,13 @@ export default function MobileScannerPage() {
   };
 
   const handleSignOut = async () => {
+    if (session && bridgeSessionIdRef.current) {
+      try {
+        await markPhoneScannerOffline(session.shopId, bridgeSessionIdRef.current);
+      } catch {
+        // ignore
+      }
+    }
     try {
       await fetch("/api/auth/shop/session", {
         method: "DELETE",
@@ -372,6 +478,8 @@ export default function MobileScannerPage() {
     setCart([]);
     setShopProducts([]);
     setShopProductsError(null);
+    setPosBridgeOnline(false);
+    setRecentBridgeEvents([]);
     setProductSearch("");
     setActiveBottomTab("cart");
     setLastInvoice(null);
@@ -396,6 +504,36 @@ export default function MobileScannerPage() {
       message: `Switched branch to ${found?.name || nextBranchId}`,
     });
   };
+
+  // Broadcast a verified scanned product directly to the Computer POS Billing Terminal
+  const broadcastProductToPos = useCallback(
+    async (product: ScannedProductDTO, rawCode: string) => {
+      if (!session || !sendToPosEnabled) return false;
+      const sid =
+        bridgeSessionIdRef.current ||
+        getOrCreatePhoneScannerSessionId(session.uid || session.username);
+      bridgeSessionIdRef.current = sid;
+      try {
+        await publishPhoneScanEvent({
+          shopId: session.shopId,
+          branchId: session.branchId,
+          branchName: session.branchName,
+          sessionId: sid,
+          scannedByUserId: session.uid || session.username,
+          scannedByUsername: session.username,
+          scannedByDisplayName: session.displayName || session.username,
+          code: rawCode || product.barcode || product.sku || product.code,
+          product,
+          quantity: 1,
+        });
+        setPosBridgeOnline(true);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [session, sendToPosEnabled]
+  );
 
   // ── Barcode Lookup via Protected GET /api/product ─────────────────────────
   const lookupAndAddBarcode = useCallback(
@@ -459,9 +597,11 @@ export default function MobileScannerPage() {
         const product = data as ScannedProductDTO;
         setCart((prev) => addScannedProductToCart(prev, product));
         setActiveBottomTab("cart");
+
+        const sentToPos = await broadcastProductToPos(product, code);
         showFeedback({
           kind: "success",
-          message: `Added ${product.name}${
+          message: `${sentToPos ? "Sent to POS • " : "Added "}${product.name}${
             product.variantLabel ? ` (${product.variantLabel})` : ""
           } • ${product.currency || "LKR"} ${Number(product.price || 0).toLocaleString()}`,
         });
@@ -474,21 +614,25 @@ export default function MobileScannerPage() {
         setIsLookingUp(false);
       }
     },
-    [session, getAuthHeaders, showFeedback]
+    [session, getAuthHeaders, broadcastProductToPos, showFeedback]
   );
 
   const handleAddCatalogProduct = useCallback(
-    (product: ScannedProductDTO) => {
+    async (product: ScannedProductDTO) => {
       setLastInvoice(null);
       setCart((prev) => addScannedProductToCart(prev, product));
+      const sentToPos = await broadcastProductToPos(
+        product,
+        product.barcode || product.sku || product.code
+      );
       showFeedback({
         kind: "success",
-        message: `Added ${product.name}${
+        message: `${sentToPos ? "Sent to POS • " : "Added "}${product.name}${
           product.variantLabel ? ` (${product.variantLabel})` : ""
         } • ${product.currency || "LKR"} ${Number(product.price || 0).toLocaleString()}`,
       });
     },
-    [showFeedback]
+    [broadcastProductToPos, showFeedback]
   );
 
   const filteredShopProducts = useMemo(() => {
@@ -833,8 +977,72 @@ export default function MobileScannerPage() {
         </button>
       </header>
 
-      {/* Camera Viewfinder + Manual Barcode Entry */}
+      {/* Camera Viewfinder + Live POS Link Status + Manual Barcode Entry */}
       <section className="px-3.5 pt-3 space-y-2.5 shrink-0">
+        {/* Live Computer POS Terminal Bridge Banner */}
+        <div className="px-3 py-2 rounded-xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              {sendToPosEnabled && posBridgeOnline && (
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              )}
+              <span
+                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                  sendToPosEnabled && posBridgeOnline
+                    ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                    : sendToPosEnabled
+                    ? "bg-amber-400"
+                    : "bg-zinc-500"
+                }`}
+              />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold text-white flex items-center gap-1.5 truncate">
+                <MonitorSmartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {sendToPosEnabled
+                    ? posBridgeOnline
+                      ? "Live Linked to POS Billing"
+                      : "Connecting to POS Billing…"
+                    : "POS Live Sync Paused"}
+                </span>
+              </div>
+              {recentBridgeEvents.length > 0 && (
+                <div className="text-[10px] text-zinc-400 truncate">
+                  Last:{" "}
+                  <span className="text-zinc-200 font-medium">
+                    {recentBridgeEvents[0].product.name}
+                  </span>{" "}
+                  •{" "}
+                  <span
+                    className={
+                      recentBridgeEvents[0].status === "consumed"
+                        ? "text-emerald-400"
+                        : "text-amber-300"
+                    }
+                  >
+                    {recentBridgeEvents[0].status === "consumed"
+                      ? "Added on POS"
+                      : "Waiting for POS…"}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSendToPosEnabled((v) => !v)}
+            className={`h-7 px-2.5 rounded-lg text-[10px] font-bold border shrink-0 cursor-pointer transition-colors ${
+              sendToPosEnabled
+                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+                : "bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white"
+            }`}
+          >
+            {sendToPosEnabled ? "Auto-Send ON" : "Auto-Send OFF"}
+          </button>
+        </div>
+
         <CameraBarcodeScanner
           onScan={lookupAndAddBarcode}
           isLookingUp={isLookingUp}

@@ -17,6 +17,15 @@ import {
   validateBarcodeCode,
   type ScannedProductDTO,
 } from "../lib/scanner/barcodeScannerHelpers.ts";
+import {
+  PHONE_SCANNER_ACTIVE_TTL_MS,
+  filterActivePhoneScannersForBranch,
+  formatActivePhoneScannerLabel,
+  isPhoneScannerSessionLive,
+  shouldProcessPhoneScanEvent,
+  type PhoneScanEventRecord,
+  type PhoneScannerSessionRecord,
+} from "../lib/scanner/phoneBridgeHelpers.ts";
 
 test("validateBarcodeCode rejects empty, path-traversal, and oversized codes", () => {
   assert.equal(validateBarcodeCode(null).valid, false);
@@ -95,4 +104,132 @@ test("barcodeCodesMatch handles exact, case-insensitive SKU, UPC-A/EAN-13 leadin
   assert.equal(barcodeCodesMatch("880123456789", "880999999999"), false);
   assert.equal(barcodeCodesMatch(undefined, "880123456789"), false);
   assert.equal(barcodeCodesMatch("880123456789", ""), false);
+});
+
+test("phone scanner presence enforces TTL, offline status, and branch isolation", () => {
+  const now = 1_000_000;
+  const activeMain: PhoneScannerSessionRecord = {
+    sessionId: "phone_u1_a",
+    shopId: "SHP-4413",
+    branchId: "main",
+    branchName: "Main Branch",
+    userId: "u1",
+    username: "safrath",
+    displayName: "Safrath",
+    role: "cashier",
+    deviceLabel: "iPhone",
+    status: "active",
+    connectedAt: now - 20_000,
+    lastHeartbeat: now - 10_000,
+    updatedAt: now - 10_000,
+  };
+  const staleMain: PhoneScannerSessionRecord = {
+    ...activeMain,
+    sessionId: "phone_u2_b",
+    username: "stale",
+    displayName: "Stale User",
+    lastHeartbeat: now - PHONE_SCANNER_ACTIVE_TTL_MS - 1_000,
+  };
+  const offlineMain: PhoneScannerSessionRecord = {
+    ...activeMain,
+    sessionId: "phone_u3_c",
+    username: "offline",
+    displayName: "Offline User",
+    status: "offline",
+  };
+  const activeBranch2: PhoneScannerSessionRecord = {
+    ...activeMain,
+    sessionId: "phone_u4_d",
+    branchId: "br_kandy",
+    branchName: "Kandy Branch",
+    username: "ahamed",
+    displayName: "Ahamed",
+  };
+
+  assert.equal(isPhoneScannerSessionLive(activeMain, now), true);
+  assert.equal(isPhoneScannerSessionLive(staleMain, now), false);
+  assert.equal(isPhoneScannerSessionLive(offlineMain, now), false);
+
+  const mainOnly = filterActivePhoneScannersForBranch(
+    [activeMain, staleMain, offlineMain, activeBranch2],
+    "main",
+    now
+  );
+  assert.equal(mainOnly.length, 1);
+  assert.equal(mainOnly[0].displayName, "Safrath");
+  assert.equal(formatActivePhoneScannerLabel(mainOnly), "Safrath • Barcode Phone Active");
+
+  const allBranches = filterActivePhoneScannersForBranch(
+    [activeMain, staleMain, offlineMain, activeBranch2],
+    "ALL",
+    now
+  );
+  assert.equal(allBranches.length, 2);
+  assert.equal(formatActivePhoneScannerLabel(allBranches), "Safrath +1 • Barcode Phones Active");
+});
+
+test("shouldProcessPhoneScanEvent filters branch, dedupes processed IDs, and ignores stale or consumed scans", () => {
+  const terminalStartedAt = 2_000_000;
+  const now = 2_010_000;
+  const processed = new Set<string>(["scan_already_done"]);
+
+  const baseEvent: PhoneScanEventRecord = {
+    eventId: "scan_live_1",
+    shopId: "SHP-4413",
+    branchId: "main",
+    branchName: "Main Branch",
+    sessionId: "phone_u1_a",
+    scannedByUserId: "u1",
+    scannedByUsername: "safrath",
+    scannedByDisplayName: "Safrath",
+    code: "880123456789",
+    product: {
+      id: "prod_1",
+      code: "880123456789",
+      name: "IPHONE 16 PRO MAX",
+      price: 220000,
+      currency: "LKR",
+    },
+    quantity: 1,
+    status: "pending",
+    createdAt: 2_005_000,
+  };
+
+  // Live pending event on matching branch -> accepted
+  assert.equal(shouldProcessPhoneScanEvent(baseEvent, "main", terminalStartedAt, processed, now), true);
+  // Different branch -> rejected
+  assert.equal(shouldProcessPhoneScanEvent(baseEvent, "br_kandy", terminalStartedAt, processed, now), false);
+  // Already processed locally -> rejected
+  assert.equal(
+    shouldProcessPhoneScanEvent(
+      { ...baseEvent, eventId: "scan_already_done" },
+      "main",
+      terminalStartedAt,
+      processed,
+      now
+    ),
+    false
+  );
+  // Already consumed by another terminal -> rejected
+  assert.equal(
+    shouldProcessPhoneScanEvent(
+      { ...baseEvent, status: "consumed" },
+      "main",
+      terminalStartedAt,
+      processed,
+      now
+    ),
+    false
+  );
+  // Historical scan created way before terminal opened -> rejected
+  assert.equal(
+    shouldProcessPhoneScanEvent(
+      { ...baseEvent, createdAt: terminalStartedAt - 60_000 },
+      "main",
+      terminalStartedAt,
+      processed,
+      now
+    ),
+    false
+  );
 });

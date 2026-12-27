@@ -94,6 +94,18 @@ import {
   roundMoney,
 } from "@/lib/promotions/engine";
 import {
+  filterActivePhoneScannersForBranch,
+  formatActivePhoneScannerLabel,
+  shouldProcessPhoneScanEvent,
+  type PhoneScanEventRecord,
+  type PhoneScannerSessionRecord,
+} from "@/lib/scanner/phoneBridgeHelpers";
+import {
+  consumePhoneScanEvent,
+  subscribeToPendingPhoneScanEvents,
+  subscribeToPhoneScannerSessions,
+} from "@/lib/services/phoneScannerBridgeService";
+import {
   getCachedStockSettings,
   subscribeToStockSettings,
 } from "@/lib/services/stockSettingsService";
@@ -239,6 +251,18 @@ export default function ShopDashboardPOS() {
   const [shopDevices, setShopDevices] = useState<PosDeviceRecord[]>([]);
   const [incomingTransfers, setIncomingTransfers] = useState<BillTransferRecord[]>([]);
   const [transferToast, setTransferToast] = useState<string | null>(null);
+
+  // Real-Time Mobile Phone Barcode Scanner Bridge State
+  const [rawPhoneScannerSessions, setRawPhoneScannerSessions] = useState<
+    PhoneScannerSessionRecord[]
+  >([]);
+  const [phonePresenceClockMs, setPhonePresenceClockMs] = useState<number>(() => Date.now());
+  const [receivePhoneScans, setReceivePhoneScans] = useState(true);
+  const [isPhoneScannerPopoverOpen, setIsPhoneScannerPopoverOpen] = useState(false);
+  const phoneScannerPopoverRef = useRef<HTMLDivElement | null>(null);
+  const terminalStartedAtRef = useRef<number>(Date.now());
+  const processedPhoneScanIdsRef = useRef<Set<string>>(new Set());
+  const handleIncomingPhoneScanRef = useRef<(event: PhoneScanEventRecord) => void>(() => {});
   const [localDevice, setLocalDevice] = useState<LocalDeviceIdentity>(() => ({
     deviceId: `DEV-${shop.shopId}-INIT`,
     shopId: shop.shopId,
@@ -643,6 +667,59 @@ export default function ShopDashboardPOS() {
     return () => {
       unsub();
       clearInterval(timer);
+    };
+  }, [shop?.shopId]);
+
+  // Active Mobile Phone Barcode Scanners for this Shop & Branch
+  const activePhoneScanners = useMemo(
+    () =>
+      filterActivePhoneScannersForBranch(
+        rawPhoneScannerSessions,
+        activeBranchId,
+        phonePresenceClockMs
+      ),
+    [rawPhoneScannerSessions, activeBranchId, phonePresenceClockMs]
+  );
+
+  const activePhoneScannerLabel = useMemo(
+    () => formatActivePhoneScannerLabel(activePhoneScanners),
+    [activePhoneScanners]
+  );
+
+  // Close phone scanner popover on outside click
+  useEffect(() => {
+    if (!isPhoneScannerPopoverOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (
+        phoneScannerPopoverRef.current &&
+        !phoneScannerPopoverRef.current.contains(e.target as Node)
+      ) {
+        setIsPhoneScannerPopoverOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [isPhoneScannerPopoverOpen]);
+
+  // Real-time Phone Scanner Presence & Incoming Scanned Product Stream
+  useEffect(() => {
+    if (!shop?.shopId) return;
+    const unsubSessions = subscribeToPhoneScannerSessions(
+      shop.shopId,
+      setRawPhoneScannerSessions
+    );
+    const presenceTick = setInterval(() => setPhonePresenceClockMs(Date.now()), 10_000);
+
+    const unsubEvents = subscribeToPendingPhoneScanEvents(shop.shopId, (pendingEvents) => {
+      for (const evt of pendingEvents) {
+        handleIncomingPhoneScanRef.current(evt);
+      }
+    });
+
+    return () => {
+      unsubSessions();
+      unsubEvents();
+      clearInterval(presenceTick);
     };
   }, [shop?.shopId]);
 
@@ -1207,6 +1284,108 @@ export default function ShopDashboardPOS() {
       return;
     }
     addProductOrVariantToCart(product);
+  };
+
+  // Subtle audible scan chime when a product arrives from a linked mobile phone scanner
+  const playPhoneScanChime = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1046.5, ctx.currentTime);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.13);
+      setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 220);
+    } catch {
+      // ignore audio autoplay restriction
+    }
+  };
+
+  // Keep latest handler ref so real-time Firestore subscription never uses stale products/cart/settings
+  handleIncomingPhoneScanRef.current = (event: PhoneScanEventRecord) => {
+    if (!receivePhoneScans || !shop?.shopId) return;
+    if (
+      !shouldProcessPhoneScanEvent(
+        event,
+        activeBranchId,
+        terminalStartedAtRef.current,
+        processedPhoneScanIdsRef.current,
+        Date.now()
+      )
+    ) {
+      return;
+    }
+
+    processedPhoneScanIdsRef.current.add(event.eventId);
+
+    void (async () => {
+      const claimed = await consumePhoneScanEvent(
+        shop.shopId,
+        event.eventId,
+        localDevice.deviceId
+      );
+      if (!claimed) return;
+
+      const dto = event.product;
+      const matchedCatalogProduct =
+        products.find((p) => p.id === dto.id) ||
+        products.find(
+          (p) =>
+            (dto.barcode && p.barcode && p.barcode.toLowerCase() === dto.barcode.toLowerCase()) ||
+            (dto.sku && p.sku && p.sku.toLowerCase() === dto.sku.toLowerCase())
+        );
+
+      let matchedVariant: ProductVariant | undefined;
+      if (matchedCatalogProduct && dto.variantId && Array.isArray(matchedCatalogProduct.variants)) {
+        matchedVariant = matchedCatalogProduct.variants.find((v) => v.id === dto.variantId);
+      }
+
+      const targetProduct: Product = matchedCatalogProduct
+        ? matchedCatalogProduct
+        : {
+            id: dto.id,
+            name: dto.name,
+            specs: dto.variantLabel || dto.brand || dto.categoryName || "",
+            price: dto.price,
+            category: "all",
+            categoryName: dto.categoryName,
+            barcode: dto.barcode || dto.code,
+            stock: typeof dto.stock === "number" ? dto.stock : 0,
+            sku: dto.sku || dto.code,
+            costPrice: dto.costPrice ?? 0,
+            brand: dto.brand,
+            imageUrl: dto.imageUrl,
+            ...(dto.variantId ? { variantId: dto.variantId } : {}),
+            ...(dto.variantLabel ? { variant: dto.variantLabel } : {}),
+          };
+
+      const repeatCount = Math.max(1, Math.min(20, Number(event.quantity) || 1));
+      for (let i = 0; i < repeatCount; i++) {
+        addProductOrVariantToCart(targetProduct, matchedVariant);
+      }
+
+      playPhoneScanChime();
+      const senderName = event.scannedByDisplayName || event.scannedByUsername || "Phone";
+      const label = dto.variantLabel ? `${dto.name} (${dto.variantLabel})` : dto.name;
+      setTransferToast(
+        `Phone Scan (${senderName}): Added ${label} • ${dto.currency || currency} ${Number(
+          dto.price || 0
+        ).toLocaleString()}`
+      );
+      setTimeout(() => setTransferToast(null), 4000);
+    })();
   };
 
   const returnRepairJobToReadyIfUnlinked = (
@@ -1961,6 +2140,101 @@ export default function ShopDashboardPOS() {
               <Clock className="w-3.5 h-3.5 text-zinc-400" />
               <span>{currentDateTime || ""}</span>
             </div>
+
+            {/* Live Connected Mobile Barcode Phone Indicator (Green Blinking Light + User Name) */}
+            {activePhoneScanners.length > 0 && (
+              <div className="relative" ref={phoneScannerPopoverRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsPhoneScannerPopoverOpen((v) => !v)}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                    receivePhoneScans
+                      ? "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200 shadow-[0_0_16px_rgba(16,185,129,0.18)]"
+                      : "bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/35 text-amber-200"
+                  }`}
+                  title={`${activePhoneScannerLabel} — Click to view connected barcode phones`}
+                >
+                  <span className="relative flex h-2.5 w-2.5 shrink-0">
+                    {receivePhoneScans && (
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-85" />
+                    )}
+                    <span
+                      className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                        receivePhoneScans
+                          ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
+                          : "bg-amber-400"
+                      }`}
+                    />
+                  </span>
+                  <Smartphone className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span className="max-w-[200px] truncate">{activePhoneScannerLabel}</span>
+                </button>
+
+                {isPhoneScannerPopoverOpen && (
+                  <div className="absolute right-0 mt-2 w-80 rounded-2xl bg-[#11131c] border border-white/15 shadow-2xl p-3.5 z-50 space-y-3">
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
+                      <div className="flex items-center gap-2">
+                        <span className="relative flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-80" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                        </span>
+                        <span className="text-xs font-bold text-white">
+                          Active Barcode Phones ({activePhoneScanners.length})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReceivePhoneScans((v) => !v)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border cursor-pointer ${
+                          receivePhoneScans
+                            ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                            : "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                        }`}
+                      >
+                        {receivePhoneScans ? "Auto-Add ON" : "Paused"}
+                      </button>
+                    </div>
+
+                    <div className="space-y-2 max-h-56 overflow-y-auto">
+                      {activePhoneScanners.map((phone) => (
+                        <div
+                          key={phone.sessionId}
+                          className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-start justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
+                              <span className="text-xs font-bold text-white truncate">
+                                {phone.displayName || phone.username}
+                              </span>
+                              <span className="text-[10px] font-mono text-zinc-400">
+                                @{phone.username}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                              {phone.deviceLabel} • {phone.branchName}
+                            </div>
+                            {phone.lastScannedProductName && (
+                              <div className="text-[10px] text-emerald-300/90 mt-1 truncate">
+                                Last scan: {phone.lastScannedProductName}
+                              </div>
+                            )}
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold shrink-0">
+                            Active
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <p className="text-[10px] text-zinc-400 leading-relaxed">
+                      Products scanned from <span className="font-mono text-zinc-200">/scan</span>{" "}
+                      on these phones are automatically added to your Current Bill.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Online / Offline status toggle (auto-syncs offline queue when toggled back Online) */}
             <button
