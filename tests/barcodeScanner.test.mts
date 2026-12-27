@@ -11,6 +11,7 @@ import {
   SCAN_COOLDOWN_MS,
   ScanCooldownTracker,
   addScannedProductToCart,
+  barcodeCodesMatch,
   calculateScannerCartTotals,
   updateScannerCartQty,
   validateBarcodeCode,
@@ -75,4 +76,23 @@ test("mobile scanner cart adds items, increments quantities, removes at 0, and c
   assert.equal(afterRemove.lineCount, 1);
   assert.equal(afterRemove.totalItems, 2);
   assert.equal(afterRemove.runningTotal, 3000);
+});
+
+test("barcodeCodesMatch handles exact, case-insensitive SKU, UPC-A/EAN-13 leading zero, and 12-vs-13 check digit scans", () => {
+  // Exact & trimmed case-insensitive
+  assert.equal(barcodeCodesMatch("880123456789", " 880123456789 "), true);
+  assert.equal(barcodeCodesMatch("VAR-4710-1T8", "var-4710-1t8"), true);
+
+  // UPC-A (12 digits) <-> EAN-13 (leading zero + 12 digits)
+  assert.equal(barcodeCodesMatch("012345678905", "0012345678905"), true);
+  assert.equal(barcodeCodesMatch("0012345678905", "012345678905"), true);
+
+  // POS generated 12-digit numeric barcode <-> EAN-13 camera scan with appended check digit
+  assert.equal(barcodeCodesMatch("880123456789", "8801234567894"), true);
+  assert.equal(barcodeCodesMatch("8801234567894", "880123456789"), true);
+
+  // Non-matching codes
+  assert.equal(barcodeCodesMatch("880123456789", "880999999999"), false);
+  assert.equal(barcodeCodesMatch(undefined, "880123456789"), false);
+  assert.equal(barcodeCodesMatch("880123456789", ""), false);
 });

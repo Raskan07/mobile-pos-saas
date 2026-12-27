@@ -12,7 +12,12 @@
 
 import type { Shop } from "../types/shop";
 import type { ShopUser, ShopSession } from "../types/user";
+import type { ProductVariant } from "../types/catalog";
 import { getAuthorizedBranchIdsForUser, isShopAdmin } from "../rbac/permissions";
+import {
+  barcodeCodesMatch,
+  type ScannedProductDTO,
+} from "../scanner/barcodeScannerHelpers";
 
 const DEFAULT_FIREBASE_PROJECT_ID = "fuel-map-a93a4";
 
@@ -407,4 +412,422 @@ export async function authenticateShopUserServer(params: {
   };
 
   return { user: effectiveUser, shop, session };
+}
+
+// ============================================================================
+// SERVER-SIDE SHOP & BRANCH PRODUCT LOOKUP (ADMIN SDK / STATELESS REST API)
+// ============================================================================
+
+interface RawFirestoreProductRecord {
+  id: string;
+  raw: Record<string, unknown>;
+  source: "branch" | "shop" | "root";
+}
+
+function normalizeBranchIdValue(branchId?: unknown): string {
+  const s = typeof branchId === "string" ? branchId.trim() : "";
+  return s && s !== "ALL" ? s : "main";
+}
+
+function buildScannedProductDto(
+  id: string,
+  code: string,
+  raw: Record<string, unknown>,
+  matchedVariant?: ProductVariant,
+  fallbackBranchId?: string
+): ScannedProductDTO {
+  const basePrice = Number(raw.sellingPrice ?? raw.price ?? 0) || 0;
+  const price =
+    matchedVariant && typeof matchedVariant.sellingPrice === "number"
+      ? matchedVariant.sellingPrice
+      : basePrice;
+  const variantLabel = matchedVariant
+    ? [matchedVariant.size, matchedVariant.color].filter(Boolean).join(" / ") ||
+      matchedVariant.sku
+    : undefined;
+  const rawStock = matchedVariant
+    ? Number(matchedVariant.stockQuantity ?? 0)
+    : Number(raw.stockQuantity ?? raw.stock ?? 0);
+  const rawReserved = matchedVariant
+    ? Number(matchedVariant.reservedQuantity ?? 0)
+    : Number(raw.reservedQuantity ?? 0);
+  const costPrice =
+    matchedVariant && typeof matchedVariant.costPrice === "number"
+      ? matchedVariant.costPrice
+      : Number(raw.costPrice ?? 0) || 0;
+
+  return {
+    id,
+    code,
+    name: String(raw.name || "Unnamed Product"),
+    price: Math.round(price * 100) / 100,
+    currency: String(raw.currency || "LKR"),
+    sku: matchedVariant?.sku || (raw.sku ? String(raw.sku) : undefined),
+    barcode:
+      matchedVariant?.barcode || (raw.barcode ? String(raw.barcode) : code),
+    stock: Math.max(0, rawStock - Math.max(0, rawReserved)),
+    costPrice,
+    categoryName: raw.categoryName ? String(raw.categoryName) : undefined,
+    brand: raw.brand ? String(raw.brand) : undefined,
+    imageUrl: raw.imageUrl
+      ? String(raw.imageUrl)
+      : Array.isArray(raw.images) && typeof raw.images[0] === "string"
+      ? raw.images[0]
+      : undefined,
+    ...(matchedVariant ? { variantId: matchedVariant.id, variantLabel } : {}),
+    shopId: raw.shopId ? String(raw.shopId).trim().toUpperCase() : undefined,
+    branchId: normalizeBranchIdValue(raw.branchId || fallbackBranchId),
+  };
+}
+
+function matchRawProductToBarcode(
+  record: RawFirestoreProductRecord,
+  code: string,
+  expectedShopId: string,
+  fallbackBranchId: string
+): ScannedProductDTO | null {
+  const { id, raw } = record;
+  const docShopId = raw.shopId ? String(raw.shopId).trim().toUpperCase() : "";
+  if (expectedShopId && docShopId && docShopId !== expectedShopId) {
+    return null;
+  }
+
+  // 1. Check variant barcodes / SKUs first so variant-specific scans get exact variant price & stock
+  const variants = Array.isArray(raw.variants) ? (raw.variants as ProductVariant[]) : [];
+  const matchedVariant = variants.find(
+    (v) =>
+      barcodeCodesMatch(v.barcode, code) ||
+      barcodeCodesMatch(v.sku, code) ||
+      barcodeCodesMatch(v.id, code)
+  );
+  if (matchedVariant) {
+    return buildScannedProductDto(id, code, raw, matchedVariant, fallbackBranchId);
+  }
+
+  // 2. Check product ID, barcode, or SKU
+  if (
+    barcodeCodesMatch(id, code) ||
+    barcodeCodesMatch(raw.barcode, code) ||
+    barcodeCodesMatch(raw.sku, code)
+  ) {
+    // If parent doc has sellingPrice === 0 and has variants, pick the first active variant price/details
+    const parentPrice = Number(raw.sellingPrice ?? raw.price ?? 0) || 0;
+    if (variants.length === 1) {
+      return buildScannedProductDto(id, code, raw, variants[0], fallbackBranchId);
+    }
+    if (parentPrice === 0 && variants.length > 0) {
+      return buildScannedProductDto(id, code, raw, variants[0], fallbackBranchId);
+    }
+    return buildScannedProductDto(id, code, raw, undefined, fallbackBranchId);
+  }
+
+  return null;
+}
+
+async function listCollectionDocsRest(collectionPath: string): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const projectId = getProjectId();
+  const docs: Array<{ id: string; data: Record<string, unknown> }> = [];
+  let pageToken = "";
+
+  // Paginate up to 5 pages (1,500 docs) cleanly
+  for (let page = 0; page < 5; page++) {
+    const qs = new URLSearchParams({ pageSize: "300" });
+    if (pageToken) qs.set("pageToken", pageToken);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      projectId
+    )}/databases/(default)/documents/${collectionPath}?${qs.toString()}`;
+
+    const res = await fetch(url, {
+      method: "GET",
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) break;
+
+    const json = (await res.json()) as {
+      documents?: FirestoreRestDocument[];
+      nextPageToken?: string;
+    };
+    for (const d of json.documents || []) {
+      docs.push({
+        id: extractDocId(d.name),
+        data: decodeFirestoreFields(d.fields),
+      });
+    }
+    if (!json.nextPageToken) break;
+    pageToken = json.nextPageToken;
+  }
+
+  return docs;
+}
+
+async function fetchDirectProductDocRest(code: string): Promise<{ id: string; data: Record<string, unknown> } | null> {
+  const projectId = getProjectId();
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/(default)/documents/products/${encodeURIComponent(code)}`;
+  const res = await fetch(url, {
+    method: "GET",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) return null;
+  const docJson = (await res.json()) as FirestoreRestDocument;
+  return {
+    id: extractDocId(docJson.name) || code,
+    data: decodeFirestoreFields(docJson.fields),
+  };
+}
+
+async function queryRootProductsByShopRest(shopId: string): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const projectId = getProjectId();
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/(default)/documents:runQuery`;
+  const res = await fetch(url, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "products" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "shopId" },
+            op: "EQUAL",
+            value: { stringValue: shopId },
+          },
+        },
+        limit: 500,
+      },
+    }),
+  });
+  if (!res.ok) return [];
+  const rows = (await res.json()) as Array<{ document?: FirestoreRestDocument }>;
+  const out: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (const row of rows || []) {
+    if (!row.document) continue;
+    out.push({
+      id: extractDocId(row.document.name),
+      data: decodeFirestoreFields(row.document.fields),
+    });
+  }
+  return out;
+}
+
+async function fetchAllShopProductsServer(
+  shopId: string,
+  branchId: string
+): Promise<RawFirestoreProductRecord[]> {
+  const normShopId = (shopId || "").trim().toUpperCase();
+  const normBranchId = normalizeBranchIdValue(branchId);
+  if (!normShopId) return [];
+
+  const merged = new Map<string, RawFirestoreProductRecord>();
+
+  // Priority 1: Firebase Admin SDK when service-account env vars are configured
+  if (hasAdminEnvVars()) {
+    try {
+      const { getAdminDb } = await import("../firebaseAdmin");
+      const adminDb = getAdminDb();
+      if (adminDb) {
+        const [branchSnap, shopSnap, rootSnap] = await Promise.all([
+          adminDb
+            .collection("shops")
+            .doc(normShopId)
+            .collection("branches")
+            .doc(normBranchId)
+            .collection("products")
+            .get()
+            .catch(() => null),
+          adminDb
+            .collection("shops")
+            .doc(normShopId)
+            .collection("products")
+            .get()
+            .catch(() => null),
+          adminDb
+            .collection("products")
+            .where("shopId", "==", normShopId)
+            .get()
+            .catch(() => null),
+        ]);
+
+        // Branch-scoped docs have highest priority
+        branchSnap?.docs.forEach((d) => {
+          merged.set(d.id, {
+            id: d.id,
+            raw: d.data() as Record<string, unknown>,
+            source: "branch",
+          });
+        });
+        shopSnap?.docs.forEach((d) => {
+          if (!merged.has(d.id)) {
+            merged.set(d.id, {
+              id: d.id,
+              raw: d.data() as Record<string, unknown>,
+              source: "shop",
+            });
+          }
+        });
+        rootSnap?.docs.forEach((d) => {
+          if (!merged.has(d.id)) {
+            merged.set(d.id, {
+              id: d.id,
+              raw: d.data() as Record<string, unknown>,
+              source: "root",
+            });
+          }
+        });
+
+        return Array.from(merged.values());
+      }
+    } catch (adminErr) {
+      console.warn("[ProductsServer] Admin SDK fallback to REST:", adminErr);
+    }
+  }
+
+  // Priority 2: Stateless Firestore REST API (works identically on Vercel Serverless & localhost)
+  const [branchDocs, shopDocs, rootDocs] = await Promise.all([
+    listCollectionDocsRest(
+      `shops/${encodeURIComponent(normShopId)}/branches/${encodeURIComponent(
+        normBranchId
+      )}/products`
+    ).catch(() => []),
+    listCollectionDocsRest(`shops/${encodeURIComponent(normShopId)}/products`).catch(
+      () => []
+    ),
+    queryRootProductsByShopRest(normShopId).catch(() => []),
+  ]);
+
+  for (const d of branchDocs) {
+    merged.set(d.id, { id: d.id, raw: d.data, source: "branch" });
+  }
+  for (const d of shopDocs) {
+    if (!merged.has(d.id)) {
+      merged.set(d.id, { id: d.id, raw: d.data, source: "shop" });
+    }
+  }
+  for (const d of rootDocs) {
+    if (!merged.has(d.id)) {
+      merged.set(d.id, { id: d.id, raw: d.data, source: "root" });
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
+/**
+ * Lists real shop & branch products (including sellable variants) for the authenticated scanner session.
+ */
+export async function listShopBranchProductsServer(
+  shopId: string,
+  branchId: string
+): Promise<ScannedProductDTO[]> {
+  const normShopId = (shopId || "").trim().toUpperCase();
+  const normBranchId = normalizeBranchIdValue(branchId);
+  const records = await fetchAllShopProductsServer(normShopId, normBranchId);
+
+  const activeRecords = records.filter((r) => r.raw.status !== "inactive");
+  const branchScoped = activeRecords.filter(
+    (r) =>
+      r.source === "branch" ||
+      normalizeBranchIdValue(r.raw.branchId) === normBranchId
+  );
+  const chosen = branchScoped.length > 0 ? branchScoped : activeRecords;
+
+  const list: ScannedProductDTO[] = [];
+  for (const r of chosen) {
+    const variants = Array.isArray(r.raw.variants)
+      ? (r.raw.variants as ProductVariant[])
+      : [];
+    if (variants.length > 0) {
+      for (const variant of variants) {
+        const variantCode = String(
+          variant.barcode || variant.sku || r.raw.barcode || r.raw.sku || r.id
+        );
+        list.push(
+          buildScannedProductDto(r.id, variantCode, r.raw, variant, normBranchId)
+        );
+      }
+    } else {
+      list.push(
+        buildScannedProductDto(
+          r.id,
+          String(r.raw.barcode || r.raw.sku || r.id),
+          r.raw,
+          undefined,
+          normBranchId
+        )
+      );
+    }
+  }
+
+  return list.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Looks up a real product by barcode / SKU / doc ID scoped strictly to `shopId` and `branchId`.
+ * Checks:
+ * 1. Direct `products/{code}` document (honoring `shopId` ownership)
+ * 2. Exact `branchId` products under `shops/{shopId}/branches/{branchId}/products` & `shops/{shopId}/products`
+ * 3. Remaining products under the same `shopId` (in case a product was stored under main/shared catalog)
+ */
+export async function lookupShopProductByBarcodeServer(
+  shopId: string,
+  branchId: string,
+  code: string
+): Promise<ScannedProductDTO | null> {
+  const normShopId = (shopId || "").trim().toUpperCase();
+  const normBranchId = normalizeBranchIdValue(branchId);
+  const cleanCode = code.trim();
+  if (!cleanCode) return null;
+
+  // 1. Direct `products/{code}` lookup (strictly verifying shopId ownership when present)
+  if (hasAdminEnvVars()) {
+    try {
+      const { getAdminDb } = await import("../firebaseAdmin");
+      const adminDb = getAdminDb();
+      if (adminDb) {
+        const directSnap = await adminDb.collection("products").doc(cleanCode).get();
+        if (directSnap.exists) {
+          const raw = directSnap.data() as Record<string, unknown>;
+          const docShopId = raw.shopId ? String(raw.shopId).trim().toUpperCase() : "";
+          if (!normShopId || !docShopId || docShopId === normShopId) {
+            return buildScannedProductDto(directSnap.id, cleanCode, raw, undefined, normBranchId);
+          }
+        }
+      }
+    } catch {
+      // proceed
+    }
+  } else {
+    const direct = await fetchDirectProductDocRest(cleanCode).catch(() => null);
+    if (direct) {
+      const docShopId = direct.data.shopId ? String(direct.data.shopId).trim().toUpperCase() : "";
+      if (!normShopId || !docShopId || docShopId === normShopId) {
+        return buildScannedProductDto(direct.id, cleanCode, direct.data, undefined, normBranchId);
+      }
+    }
+  }
+
+  if (!normShopId) return null;
+
+  const allRecords = await fetchAllShopProductsServer(normShopId, normBranchId);
+
+  // 2. First pass: exact branch match (`source === "branch"` or `branchId === normBranchId`)
+  for (const rec of allRecords) {
+    if (rec.source === "branch" || normalizeBranchIdValue(rec.raw.branchId) === normBranchId) {
+      const matched = matchRawProductToBarcode(rec, cleanCode, normShopId, normBranchId);
+      if (matched) return matched;
+    }
+  }
+
+  // 3. Second pass: any product belonging to the same `shopId` (handles legacy/shared products)
+  for (const rec of allRecords) {
+    const matched = matchRawProductToBarcode(rec, cleanCode, normShopId, normBranchId);
+    if (matched) return matched;
+  }
+
+  return null;
 }

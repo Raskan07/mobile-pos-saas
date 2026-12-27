@@ -30,7 +30,9 @@ import {
   Minus,
   Package,
   Plus,
+  RefreshCw,
   ScanBarcode,
+  Search,
   ShoppingCart,
   Trash2,
   X,
@@ -82,8 +84,13 @@ export default function MobileScannerPage() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  // ── Scanner & Cart State ───────────────────────────────────────────────────
+  // ── Scanner, Live Shop Products & Cart State ──────────────────────────────
   const [cart, setCart] = useState<ScannerCartItem[]>([]);
+  const [shopProducts, setShopProducts] = useState<ScannedProductDTO[]>([]);
+  const [loadingShopProducts, setLoadingShopProducts] = useState(false);
+  const [shopProductsError, setShopProductsError] = useState<string | null>(null);
+  const [activeBottomTab, setActiveBottomTab] = useState<"cart" | "products">("cart");
+  const [productSearch, setProductSearch] = useState("");
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [manualCode, setManualCode] = useState("");
   const [feedback, setFeedback] = useState<ScanFeedback | null>(null);
@@ -97,6 +104,70 @@ export default function MobileScannerPage() {
   const showFeedback = useCallback((next: ScanFeedback) => {
     setFeedback(next);
   }, []);
+
+  // Build auth headers using Firebase Auth ID token when signed in
+  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (auth.currentUser) {
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        if (idToken) {
+          headers.Authorization = `Bearer ${idToken}`;
+        }
+      } catch {
+        // Fall back to HttpOnly session cookie
+      }
+    }
+    return headers;
+  }, []);
+
+  // Fetch real shop + branch products from Firestore via GET /api/product?list=1&branchId=...
+  const fetchShopBranchProducts = useCallback(
+    async (activeSession: ActiveScannerSession) => {
+      setLoadingShopProducts(true);
+      setShopProductsError(null);
+      try {
+        const headers = await getAuthHeaders();
+        const params = new URLSearchParams({
+          list: "1",
+          branchId: activeSession.branchId,
+        });
+        const res = await fetch(`/api/product?${params.toString()}`, {
+          method: "GET",
+          headers,
+          credentials: "include",
+          cache: "no-store",
+        });
+        const data = await res.json().catch(() => null);
+        if (res.status === 401) {
+          setSession(null);
+          return;
+        }
+        if (!res.ok) {
+          setShopProductsError(
+            data?.error || "Could not load products for this branch."
+          );
+          return;
+        }
+        setShopProducts(Array.isArray(data?.products) ? data.products : []);
+      } catch {
+        setShopProductsError("Network error loading shop products.");
+      } finally {
+        setLoadingShopProducts(false);
+      }
+    },
+    [getAuthHeaders]
+  );
+
+  // Auto-load live shop + branch products whenever session shopId or branchId changes
+  useEffect(() => {
+    if (!session) {
+      setShopProducts([]);
+      setShopProductsError(null);
+      return;
+    }
+    void fetchShopBranchProducts(session);
+  }, [session, fetchShopBranchProducts]);
 
   // Auto-dismiss feedback toast after 3.5s
   useEffect(() => {
@@ -299,10 +370,31 @@ export default function MobileScannerPage() {
     }
     setSession(null);
     setCart([]);
+    setShopProducts([]);
+    setShopProductsError(null);
+    setProductSearch("");
+    setActiveBottomTab("cart");
     setLastInvoice(null);
     setLoginStep(1);
     setPassword("");
     setFeedback(null);
+  };
+
+  // Switch active branch inside scanner session (reloads live branch products & updates scan scope)
+  const handleSwitchBranch = (nextBranchId: string) => {
+    if (!session || nextBranchId === session.branchId) return;
+    const found = branches.find((b) => b.branchId === nextBranchId);
+    setSession({
+      ...session,
+      branchId: nextBranchId,
+      branchName: found?.name || nextBranchId,
+    });
+    setCart([]);
+    setLastInvoice(null);
+    showFeedback({
+      kind: "success",
+      message: `Switched branch to ${found?.name || nextBranchId}`,
+    });
   };
 
   // ── Barcode Lookup via Protected GET /api/product ─────────────────────────
@@ -315,17 +407,7 @@ export default function MobileScannerPage() {
       setIsLookingUp(true);
       setLastInvoice(null);
       try {
-        const headers: Record<string, string> = {};
-        if (auth.currentUser) {
-          try {
-            const idToken = await auth.currentUser.getIdToken();
-            if (idToken) {
-              headers.Authorization = `Bearer ${idToken}`;
-            }
-          } catch {
-            // Fall back to HttpOnly session cookie
-          }
-        }
+        const headers = await getAuthHeaders();
 
         const params = new URLSearchParams({
           code,
@@ -361,7 +443,7 @@ export default function MobileScannerPage() {
         if (res.status === 404) {
           showFeedback({
             kind: "error",
-            message: `Unknown barcode: ${code}`,
+            message: data?.error || `Unknown barcode: ${code}`,
           });
           return;
         }
@@ -376,6 +458,7 @@ export default function MobileScannerPage() {
 
         const product = data as ScannedProductDTO;
         setCart((prev) => addScannedProductToCart(prev, product));
+        setActiveBottomTab("cart");
         showFeedback({
           kind: "success",
           message: `Added ${product.name}${
@@ -391,8 +474,37 @@ export default function MobileScannerPage() {
         setIsLookingUp(false);
       }
     },
-    [session, showFeedback]
+    [session, getAuthHeaders, showFeedback]
   );
+
+  const handleAddCatalogProduct = useCallback(
+    (product: ScannedProductDTO) => {
+      setLastInvoice(null);
+      setCart((prev) => addScannedProductToCart(prev, product));
+      showFeedback({
+        kind: "success",
+        message: `Added ${product.name}${
+          product.variantLabel ? ` (${product.variantLabel})` : ""
+        } • ${product.currency || "LKR"} ${Number(product.price || 0).toLocaleString()}`,
+      });
+    },
+    [showFeedback]
+  );
+
+  const filteredShopProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return shopProducts;
+    return shopProducts.filter((p) => {
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.barcode || "").toLowerCase().includes(q) ||
+        (p.sku || "").toLowerCase().includes(q) ||
+        (p.variantLabel || "").toLowerCase().includes(q) ||
+        (p.brand || "").toLowerCase().includes(q) ||
+        (p.categoryName || "").toLowerCase().includes(q)
+      );
+    });
+  }, [shopProducts, productSearch]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -472,6 +584,8 @@ export default function MobileScannerPage() {
         itemCount: totals.totalItems,
       });
       setCart([]);
+      // Refresh live branch stock after checkout
+      void fetchShopBranchProducts(session);
       showFeedback({
         kind: "success",
         message: `Sale completed (${data?.sale?.invoiceNumber || "Saved"})`,
@@ -677,17 +791,32 @@ export default function MobileScannerPage() {
     <main className="min-h-dvh bg-[#07080d] text-zinc-100 flex flex-col max-w-lg mx-auto">
       {/* Compact Sticky Top Bar */}
       <header className="sticky top-0 z-30 bg-[#0b0d15]/95 backdrop-blur-xl border-b border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <ScanBarcode className="w-4 h-4 text-orange-400 shrink-0" />
             <span className="text-sm font-bold text-white truncate">
               {session.shopName}
             </span>
           </div>
-          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate">
-            <span className="font-mono text-orange-300/90">{session.shopId}</span>
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 truncate mt-0.5">
+            <span className="font-mono text-orange-300/90 shrink-0">{session.shopId}</span>
             <span>•</span>
-            <span className="truncate">{session.branchName}</span>
+            {branches.length > 1 ? (
+              <select
+                aria-label="Active Branch"
+                value={session.branchId}
+                onChange={(e) => handleSwitchBranch(e.target.value)}
+                className="bg-white/[0.06] border border-white/10 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-200 focus:outline-none focus:border-orange-500 max-w-[130px] truncate"
+              >
+                {branches.map((b) => (
+                  <option key={b.branchId} value={b.branchId} className="bg-[#11131c]">
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="truncate">{session.branchName}</span>
+            )}
             <span>•</span>
             <span className="truncate">{session.displayName}</span>
           </div>
@@ -789,103 +918,281 @@ export default function MobileScannerPage() {
         )}
       </section>
 
-      {/* Running Cart List */}
-      <section className="flex-1 px-3.5 py-3 space-y-2 overflow-y-auto pb-28">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-zinc-200">
-            <ShoppingCart className="w-3.5 h-3.5 text-orange-400" />
-            <span>Scanned Cart</span>
-            <span className="px-1.5 py-0.5 rounded-full bg-white/[0.08] text-[10px] font-mono text-zinc-300">
-              {totals.totalItems}
-            </span>
-          </div>
-          {cart.length > 0 && (
+      {/* Scanned Cart & Live Shop Branch Products */}
+      <section className="flex-1 px-3.5 py-3 space-y-2.5 overflow-y-auto pb-28">
+        {/* 2-Tab Switcher: Scanned Cart vs Live Shop Branch Products */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex p-1 rounded-xl bg-[#11131c] border border-white/[0.08]">
             <button
               type="button"
-              onClick={() => setCart([])}
-              className="text-[11px] text-zinc-400 hover:text-rose-300 cursor-pointer"
+              onClick={() => setActiveBottomTab("cart")}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                activeBottomTab === "cart"
+                  ? "bg-orange-500 text-zinc-950"
+                  : "text-zinc-300 hover:text-white"
+              }`}
             >
-              Clear all
+              <ShoppingCart className="w-3.5 h-3.5" />
+              <span>Cart</span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                  activeBottomTab === "cart"
+                    ? "bg-black/20 text-zinc-950 font-bold"
+                    : "bg-white/[0.08] text-zinc-300"
+                }`}
+              >
+                {totals.totalItems}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveBottomTab("products")}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                activeBottomTab === "products"
+                  ? "bg-orange-500 text-zinc-950"
+                  : "text-zinc-300 hover:text-white"
+              }`}
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Products</span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                  activeBottomTab === "products"
+                    ? "bg-black/20 text-zinc-950 font-bold"
+                    : "bg-white/[0.08] text-zinc-300"
+                }`}
+              >
+                {shopProducts.length}
+              </span>
+            </button>
+          </div>
+
+          {activeBottomTab === "cart" ? (
+            cart.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setCart([])}
+                className="text-[11px] text-zinc-400 hover:text-rose-300 cursor-pointer"
+              >
+                Clear all
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              disabled={loadingShopProducts}
+              onClick={() => void fetchShopBranchProducts(session)}
+              aria-label="Refresh shop products"
+              className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] text-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${loadingShopProducts ? "animate-spin" : ""}`}
+              />
+              <span>Refresh</span>
             </button>
           )}
         </div>
 
-        {cart.length === 0 ? (
-          <div className="py-10 rounded-2xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center text-center px-4 gap-2">
-            <Package className="w-7 h-7 text-zinc-600" />
-            <p className="text-xs font-semibold text-zinc-300">Ready to Scan</p>
-            <p className="text-[11px] text-zinc-500 max-w-xs">
-              Point the back camera at any product barcode to automatically fetch its price and add it to the cart.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {cart.map((item) => (
-              <div
-                key={item.key}
-                className="p-3 rounded-2xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2.5"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold text-white truncate">
-                    {item.product.name}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-0.5 flex-wrap">
-                    {item.product.variantLabel && (
-                      <span className="text-orange-300/90">{item.product.variantLabel}</span>
-                    )}
-                    <span className="font-mono text-zinc-500">
-                      {item.product.barcode || item.product.sku || item.product.code}
-                    </span>
-                  </div>
-                  <div className="text-[11px] font-mono text-zinc-300 mt-1">
-                    {item.product.currency || currency}{" "}
-                    {item.product.price.toLocaleString("en-US", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}{" "}
-                    × {item.quantity} ={" "}
-                    <span className="font-bold text-emerald-300">
+        {activeBottomTab === "cart" ? (
+          cart.length === 0 ? (
+            <div className="py-10 rounded-2xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center text-center px-4 gap-2">
+              <Package className="w-7 h-7 text-zinc-600" />
+              <p className="text-xs font-semibold text-zinc-300">Ready to Scan</p>
+              <p className="text-[11px] text-zinc-500 max-w-xs">
+                Point the back camera at any barcode from{" "}
+                <span className="text-zinc-300 font-medium">{session.branchName}</span>{" "}
+                ({shopProducts.length} active products loaded) to add it to the cart.
+              </p>
+              {shopProducts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveBottomTab("products")}
+                  className="mt-1 h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-orange-300 cursor-pointer"
+                >
+                  Browse {shopProducts.length} Branch Products →
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {cart.map((item) => (
+                <div
+                  key={item.key}
+                  className="p-3 rounded-2xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold text-white truncate">
+                      {item.product.name}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-0.5 flex-wrap">
+                      {item.product.variantLabel && (
+                        <span className="text-orange-300/90">{item.product.variantLabel}</span>
+                      )}
+                      <span className="font-mono text-zinc-500">
+                        {item.product.barcode || item.product.sku || item.product.code}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-300 mt-1">
                       {item.product.currency || currency}{" "}
-                      {(item.product.price * item.quantity).toLocaleString("en-US", {
+                      {item.product.price.toLocaleString("en-US", {
                         minimumFractionDigits: 2,
                         maximumFractionDigits: 2,
-                      })}
+                      })}{" "}
+                      × {item.quantity} ={" "}
+                      <span className="font-bold text-emerald-300">
+                        {item.product.currency || currency}{" "}
+                        {(item.product.price * item.quantity).toLocaleString("en-US", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Thumb-Friendly Quantity Stepper */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Decrease quantity of ${item.product.name}`}
+                      onClick={() =>
+                        setCart((prev) => updateScannerCartQty(prev, item.key, -1))
+                      }
+                      className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 flex items-center justify-center text-white cursor-pointer active:scale-95"
+                    >
+                      {item.quantity === 1 ? (
+                        <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                      ) : (
+                        <Minus className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <span className="w-7 text-center text-xs font-mono font-bold text-white">
+                      {item.quantity}
                     </span>
+                    <button
+                      type="button"
+                      aria-label={`Increase quantity of ${item.product.name}`}
+                      onClick={() =>
+                        setCart((prev) => updateScannerCartQty(prev, item.key, 1))
+                      }
+                      className="w-9 h-9 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/35 flex items-center justify-center text-orange-300 cursor-pointer active:scale-95"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
+              ))}
+            </div>
+          )
+        ) : (
+          /* Live Shop + Branch Products Tab */
+          <div className="space-y-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={productSearch}
+                onChange={(e) => setProductSearch(e.target.value)}
+                placeholder={`Search ${session.branchName} products, barcode, SKU…`}
+                className="w-full h-9 pl-9 pr-3 rounded-xl bg-[#11131c] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-orange-500"
+              />
+            </div>
 
-                {/* Thumb-Friendly Quantity Stepper */}
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    aria-label={`Decrease quantity of ${item.product.name}`}
-                    onClick={() =>
-                      setCart((prev) => updateScannerCartQty(prev, item.key, -1))
-                    }
-                    className="w-9 h-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 flex items-center justify-center text-white cursor-pointer active:scale-95"
-                  >
-                    {item.quantity === 1 ? (
-                      <Trash2 className="w-3.5 h-3.5 text-rose-400" />
-                    ) : (
-                      <Minus className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                  <span className="w-7 text-center text-xs font-mono font-bold text-white">
-                    {item.quantity}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={`Increase quantity of ${item.product.name}`}
-                    onClick={() =>
-                      setCart((prev) => updateScannerCartQty(prev, item.key, 1))
-                    }
-                    className="w-9 h-9 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/35 flex items-center justify-center text-orange-300 cursor-pointer active:scale-95"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+            {shopProductsError && (
+              <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{shopProductsError}</span>
               </div>
-            ))}
+            )}
+
+            {loadingShopProducts && shopProducts.length === 0 ? (
+              <div className="py-10 rounded-2xl bg-white/[0.02] border border-white/[0.06] flex flex-col items-center justify-center gap-2">
+                <div className="w-6 h-6 rounded-full border-2 border-orange-500/30 border-t-orange-500 animate-spin" />
+                <p className="text-[11px] text-zinc-400">
+                  Loading products for {session.shopId} ({session.branchName})…
+                </p>
+              </div>
+            ) : filteredShopProducts.length === 0 ? (
+              <div className="py-8 rounded-2xl bg-white/[0.02] border border-white/[0.06] text-center px-4">
+                <p className="text-xs font-semibold text-zinc-300">
+                  No matching products found
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-1">
+                  {shopProducts.length === 0
+                    ? `No products are registered under ${session.shopId} (${session.branchName}) yet.`
+                    : "Try searching by product name, barcode, or SKU."}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {filteredShopProducts.map((product) => {
+                  const itemKey = product.variantId
+                    ? `${product.id}::${product.variantId}`
+                    : product.id;
+                  const inCartQty =
+                    cart.find((c) => c.key === itemKey)?.quantity || 0;
+                  const stockQty =
+                    typeof product.stock === "number" ? product.stock : undefined;
+
+                  return (
+                    <div
+                      key={itemKey}
+                      className="p-3 rounded-2xl bg-[#11131c] border border-white/[0.08] flex items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-white truncate">
+                            {product.name}
+                          </span>
+                          {inCartQty > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-md bg-orange-500/20 text-orange-300 text-[10px] font-mono font-bold shrink-0">
+                              ×{inCartQty}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-0.5 flex-wrap">
+                          {product.variantLabel && (
+                            <span className="text-orange-300/90">
+                              {product.variantLabel}
+                            </span>
+                          )}
+                          <span className="font-mono text-zinc-500">
+                            {product.barcode || product.sku || product.id}
+                          </span>
+                          {stockQty !== undefined && (
+                            <span
+                              className={`font-mono text-[10px] px-1.5 py-0.2 rounded ${
+                                stockQty > 0
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-rose-500/15 text-rose-300"
+                              }`}
+                            >
+                              Stock: {stockQty}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs font-mono font-bold text-emerald-300 mt-1">
+                          {product.currency || currency}{" "}
+                          {product.price.toLocaleString("en-US", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label={`Add ${product.name} to cart`}
+                        onClick={() => handleAddCatalogProduct(product)}
+                        className="h-9 px-3 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/35 text-orange-300 text-xs font-bold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </section>

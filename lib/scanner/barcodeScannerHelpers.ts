@@ -9,6 +9,42 @@
 export const SCAN_COOLDOWN_MS = 2000;
 
 /**
+ * Matches a stored product/variant barcode or SKU against a camera-scanned code.
+ * Handles:
+ * - Case-insensitive trimmed exact match
+ * - UPC-A (12 digits) ↔ EAN-13 (leading "0" + 12 digits) equivalence
+ * - 12-digit stored numeric barcode vs 13-digit EAN-13 scan with check digit
+ */
+export function barcodeCodesMatch(candidate: unknown, scannedCode: string): boolean {
+  if (typeof candidate !== "string") return false;
+  const a = candidate.trim();
+  const b = scannedCode.trim();
+  if (!a || !b) return false;
+
+  if (a === b || a.toLowerCase() === b.toLowerCase()) {
+    return true;
+  }
+
+  // Numeric-only barcode normalizations (UPC-A / EAN-13 / leading zero / check digit)
+  const digitsOnly = /^\d+$/;
+  if (digitsOnly.test(a) && digitsOnly.test(b)) {
+    // Strip leading zeros if one is UPC-A (12) and the other is EAN-13 with leading 0 (13)
+    if (a.replace(/^0+/, "") === b.replace(/^0+/, "")) {
+      return true;
+    }
+    // 12-digit generated POS barcode printed as EAN-13 (12 digits + 1 check digit = 13)
+    if (a.length === 12 && b.length === 13 && b.startsWith(a)) {
+      return true;
+    }
+    if (b.length === 12 && a.length === 13 && a.startsWith(b)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Validates and normalizes a raw barcode/product code query parameter.
  * Rejects empty values, path traversal characters (`/`), control characters,
  * or absurdly long strings (> 128 chars).
