@@ -329,9 +329,15 @@ export default function SpaceFoxShopAuthPage() {
         }),
       });
 
-      const sessionData = await sessionRes.json().catch(() => ({}));
+      const sessionData = await sessionRes.json().catch(() => null);
       if (!sessionRes.ok || !sessionData?.authenticated || !sessionData?.user || !sessionData?.session) {
-        throw new Error(sessionData?.error || "Invalid username or password for this shop.");
+        if (sessionData?.error) {
+          throw new Error(sessionData.error);
+        }
+        if (sessionRes.status >= 500) {
+          throw new Error(`Server error (HTTP ${sessionRes.status}). Please try again.`);
+        }
+        throw new Error(`Login failed (HTTP ${sessionRes.status}). Please check your credentials.`);
       }
 
       const resolvedShop = sessionData.shop || verifiedShop;

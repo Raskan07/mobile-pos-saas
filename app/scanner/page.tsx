@@ -243,9 +243,15 @@ export default function MobileScannerPage() {
         }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => null);
       if (!res.ok || !data?.authenticated) {
-        throw new Error(data?.error || "Invalid username or password.");
+        if (data?.error) {
+          throw new Error(data.error);
+        }
+        if (res.status >= 500) {
+          throw new Error(`Server error (HTTP ${res.status}). Please try again.`);
+        }
+        throw new Error(`Login failed (HTTP ${res.status}). Please check your credentials.`);
       }
 
       // Sign into Firebase Auth with the server-minted custom token when configured,

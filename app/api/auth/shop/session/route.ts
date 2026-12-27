@@ -3,16 +3,15 @@
  *
  * Server-side Shop User Authentication & HttpOnly Cookie Endpoint.
  *
- * Responsibilities:
- * - POST: Verifies `shopId`, `username`, and `password` on the server using the
- *   existing `authenticateShopUser` multi-tenant service (`shops/{shopId}/users`),
- *   and issues an HttpOnly, Secure (in prod), SameSite=Lax `skyfox_shop_session` cookie.
- * - GET: Verifies the active `skyfox_shop_session` cookie on the server.
- * - DELETE: Clears the `skyfox_shop_session` cookie on logout.
+ * Uses stateless server-side Firestore REST / Admin SDK lookup (`authenticateShopUserServer`)
+ * so login is fast and reliable on Vercel Serverless (zero Firebase Web SDK stream hangs).
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { authenticateShopUser, normalizeShopId } from "@/lib/services/shopAuthService";
+import {
+  authenticateShopUserServer,
+  ShopAuthError,
+} from "@/lib/services/firestoreServerRest";
 import {
   SHOP_SESSION_COOKIE_NAME,
   createShopServerSessionToken,
@@ -20,12 +19,30 @@ import {
   getSecureCookieOptions,
   isRequestHttps,
 } from "@/lib/auth/serverSession";
-import { getAdminAuth } from "@/lib/firebaseAdmin";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function hasFirebaseAdminEnv(): boolean {
+  return Boolean(
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY?.trim() ||
+      (process.env.FIREBASE_PROJECT_ID?.trim() &&
+        process.env.FIREBASE_CLIENT_EMAIL?.trim() &&
+        process.env.FIREBASE_PRIVATE_KEY?.trim())
+  );
+}
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    const shopId = normalizeShopId(String(body.shopId || ""));
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json(
+        { error: "Invalid login request payload." },
+        { status: 400 }
+      );
+    }
+
+    const shopId = String(body.shopId || "").trim().toUpperCase();
     const username = String(body.username || "").trim();
     const password = String(body.password || "");
     const selectedBranchId = String(body.selectedBranchId || "main").trim();
@@ -38,14 +55,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Verify shop, user credentials, suspension state, and branch assignment on the server
-    const { user, shop, session } = await authenticateShopUser(
+    const { user, shop, session } = await authenticateShopUserServer({
       shopId,
-      username,
+      usernameOrEmail: username,
       password,
       selectedBranchId,
-      selectedBranchName
-    );
+      selectedBranchName,
+    });
 
     const token = await createShopServerSessionToken({
       uid: user.uid,
@@ -58,32 +74,37 @@ export async function POST(request: NextRequest) {
       branchName: selectedBranchName,
     });
 
-    // Optional: mint a Firebase Custom Token when Firebase Admin SDK credentials are configured
-    // so mobile clients (e.g. /scanner) can sign into Firebase Auth and send Bearer ID tokens.
+    // Optional: mint a Firebase Custom Token ONLY when Firebase Admin env vars are present
     let firebaseCustomToken: string | undefined;
-    try {
-      const adminAuth = getAdminAuth();
-      if (adminAuth) {
-        firebaseCustomToken = await adminAuth.createCustomToken(user.uid, {
-          shopId: shop.shopId,
-          shopName: shop.shopName,
-          branchId: selectedBranchId,
-          branchName: selectedBranchName,
-          role: user.role || "cashier",
-          username: user.username,
-        });
+    if (hasFirebaseAdminEnv()) {
+      try {
+        const { getAdminAuth } = await import("@/lib/firebaseAdmin");
+        const adminAuth = getAdminAuth();
+        if (adminAuth) {
+          firebaseCustomToken = await adminAuth.createCustomToken(user.uid, {
+            shopId: shop.shopId,
+            shopName: shop.shopName,
+            branchId: selectedBranchId,
+            branchName: selectedBranchName,
+            role: user.role || "cashier",
+            username: user.username,
+          });
+        }
+      } catch (customTokenErr) {
+        console.warn("[ShopSession] Could not mint Firebase custom token:", customTokenErr);
       }
-    } catch (customTokenErr) {
-      console.warn("[ShopSession] Could not mint Firebase custom token:", customTokenErr);
     }
 
-    const response = NextResponse.json({
-      authenticated: true,
-      user,
-      shop,
-      session,
-      ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
-    });
+    const response = NextResponse.json(
+      {
+        authenticated: true,
+        user,
+        shop,
+        session,
+        ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
 
     response.cookies.set(
       SHOP_SESSION_COOKIE_NAME,
@@ -92,11 +113,16 @@ export async function POST(request: NextRequest) {
     );
 
     return response;
-  } catch (err: any) {
-    return NextResponse.json(
-      { error: err?.message || "Invalid shop credentials." },
-      { status: 401 }
-    );
+  } catch (err: unknown) {
+    if (err instanceof ShopAuthError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    console.error("[ShopSession] Unexpected server authentication error:", err);
+    const message =
+      err instanceof Error
+        ? err.message
+        : "Authentication service temporarily unavailable. Please try again.";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
 
@@ -108,10 +134,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ authenticated: false }, { status: 401 });
   }
 
-  return NextResponse.json({
-    authenticated: true,
-    session: verified,
-  });
+  return NextResponse.json(
+    {
+      authenticated: true,
+      session: verified,
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 export async function DELETE(request: NextRequest) {
